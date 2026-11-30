@@ -139,8 +139,11 @@ void PeerEventHandler::OnReceiveDataBuffer(
   if (size > 0 && size < 200) {
     const std::string peek(data, std::min<size_t>(size, 64));
     if (peek.find("\"type\":17") != std::string::npos) {
+      // Log every empty snapshot: it is the lift signal, it is rare, and
+      // sampling used to hide whether it ever arrived.
+      const bool empty_snapshot = peek.find("\"p\":[]") != std::string::npos;
       static std::atomic<uint32_t> touch_rx_log{0};
-      if (touch_rx_log++ % 60 == 0) {
+      if (empty_snapshot || touch_rx_log++ % 60 == 0) {
         LOG_INFO("Touch payload received: stream={}, size={}, body={}",
                  source_id, size, peek);
       }
@@ -673,7 +676,9 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
     // still proving whether a snapshot ever arrived.
     static std::atomic<uint32_t> touch_log_counter{0};
     const uint32_t touch_seq = touch_log_counter.fetch_add(1);
-    if (touch_seq % 120 == 0) {
+    // Empty snapshots are logged every time: they are the lift signal and they
+    // are rare, while sampling hid whether they ever arrived.
+    if (touch_seq % 120 == 0 || remote_action.t.count == 0) {
       LOG_INFO("Touch snapshot received: contacts={}, display={}, seq={}",
                remote_action.t.count, display, touch_seq);
     }

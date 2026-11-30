@@ -1008,11 +1008,13 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
 - (void)sendTouches:(NSArray<NSNumber *> *)points {
   static NSUInteger send_log_counter = 0;
   const std::string json = TouchJSON(points);
-  if (send_log_counter++ % 60 == 0) {
+  if (send_log_counter++ % 60 == 0 || points.count == 0) {
     // The encoded payload is privacy-redacted in device logs, so report its
     // length instead: zero means to_json rejected it and nothing was sent.
     // peer tells the two failure modes apart, since sendMessage drops the
     // frame silently when the controller peer is not up yet.
+    // Empty snapshots are logged every time: they are rare and they carry the
+    // lift signal the host needs to release its contacts.
     const bool peer_ready = _state->controller_peer != nullptr;
     NSLog(@"[CrossDesk] sendTouches n=%lu bytes=%lu peer=%d",
           (unsigned long)(points.count / 3), (unsigned long)json.size(),

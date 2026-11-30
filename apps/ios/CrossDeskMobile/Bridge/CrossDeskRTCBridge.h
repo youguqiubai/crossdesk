@@ -203,6 +203,10 @@ typedef struct {
 - (void)sendWindowsKeyCode:(NSUInteger)keyCode isDown:(BOOL)isDown;
 - (void)sendKeyChord:(NSUInteger)keyCode modifiers:(NSArray<NSNumber *> *)modifiers;
 - (void)sendText:(NSString *)text;
+// Controller microphone audio: 48 kHz, mono, signed 16-bit little-endian PCM.
+// Travelling on the audio stream the host already reserves keeps the media path
+// unchanged; the host decides whether anything consumes it.
+- (void)sendMicrophonePCM:(NSData *)pcm;
 - (void)sendCommittedText:(NSString *)text;
 - (void)switchToDisplay:(NSInteger)displayIndex;
 - (void)setAudioEnabled:(BOOL)enabled;

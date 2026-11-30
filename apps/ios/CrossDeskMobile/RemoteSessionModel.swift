@@ -274,6 +274,9 @@ private final class RemoteAudioPlayer {
     private let format = AVAudioFormat(standardFormatWithSampleRate: 48_000,
                                        channels: 1)!
     private var enabled = true
+    // The microphone and playback share one AVAudioSession. Which category the
+    // session takes is decided here, because only one of them can own it.
+    private var microphoneActive = false
     private var queuedBuffers = 0
 
     init() {
@@ -286,11 +289,29 @@ private final class RemoteAudioPlayer {
             self.enabled = value
             if value {
                 self.startIfNeeded()
-            } else {
+            } else if !self.microphoneActive {
                 self.player.stop()
                 self.engine.stop()
                 self.queuedBuffers = 0
             }
+        }
+    }
+
+    /// Switches the shared session between playback-only and play-and-record.
+    ///
+    /// A category change restarts the audio unit, so the engine is torn down and
+    /// rebuilt here; the caller installs the input tap only after this returns,
+    /// otherwise the tap is lost with the restarted engine.
+    func setMicrophoneActive(_ value: Bool) {
+        // Synchronous on purpose: the caller installs the input tap right after
+        // this returns, and a tap installed before the category switch throws.
+        queue.sync {
+            guard self.microphoneActive != value else { return }
+            self.microphoneActive = value
+            self.player.stop()
+            self.engine.stop()
+            self.queuedBuffers = 0
+            self.startIfNeeded()
         }
     }
 
@@ -337,17 +358,120 @@ private final class RemoteAudioPlayer {
     }
 
     private func startIfNeeded() {
-        guard enabled, !engine.isRunning else { return }
+        // Recording keeps the engine alive even when playback is muted: the
+        // input tap lives on this same engine.
+        guard enabled || microphoneActive, !engine.isRunning else { return }
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .moviePlayback,
-                                    options: [.mixWithOthers])
+            if microphoneActive {
+                // .voiceChat engages the system echo canceller, which is what
+                // stops the host's own audio from travelling back as our voice.
+                try session.setCategory(.playAndRecord, mode: .voiceChat,
+                                        options: [.defaultToSpeaker, .allowBluetooth])
+            } else {
+                try session.setCategory(.playback, mode: .moviePlayback,
+                                        options: [.mixWithOthers])
+            }
             try session.setActive(true)
             try engine.start()
             player.play()
         } catch {
             // The next PCM packet retries activation after route changes.
         }
+    }
+}
+
+/// Captures the phone microphone as 48 kHz, mono, signed 16-bit PCM.
+///
+/// Routing is not managed here on purpose: the shared AVAudioSession is owned by
+/// RemoteAudioPlayer, which has to be in `.playAndRecord` before a tap can even
+/// be installed. This class only runs its own engine and converts whatever the
+/// device produces into the one format the wire carries.
+private final class RemoteMicrophone {
+    private let engine = AVAudioEngine()
+    private let queue = DispatchQueue(label: "cn.crossdesk.mobile.mic")
+    private var running = false
+    private let outputFormat = AVAudioFormat(commonFormat: .pcmFormatInt16,
+                                             sampleRate: 48_000,
+                                             channels: 1,
+                                             interleaved: true)!
+
+    /// Called on the capture thread with interleaved little-endian Int16.
+    var onSamples: ((Data) -> Void)?
+
+    static func requestPermission(_ completion: @escaping (Bool) -> Void) {
+        if #available(iOS 17.0, *) {
+            AVAudioApplication.requestRecordPermission(completionHandler: completion)
+        } else {
+            AVAudioSession.sharedInstance().requestRecordPermission(completion)
+        }
+    }
+
+    func start() -> Bool {
+        var started = false
+        queue.sync {
+            guard !running else {
+                started = true
+                return
+            }
+            let input = engine.inputNode
+            let inputFormat = input.outputFormat(forBus: 0)
+            // A session that is not in a record category reports 0 Hz, and
+            // installTap raises an Objective-C exception in that state, which
+            // Swift cannot catch. Bail out before touching the node.
+            guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
+                  let converter = AVAudioConverter(from: inputFormat,
+                                                   to: outputFormat) else {
+                return
+            }
+            input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) {
+                [weak self] buffer, _ in
+                self?.convert(buffer, using: converter)
+            }
+            do {
+                try engine.start()
+                running = true
+                started = true
+            } catch {
+                input.removeTap(onBus: 0)
+            }
+        }
+        return started
+    }
+
+    func stop() {
+        queue.sync {
+            guard running else { return }
+            running = false
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+        }
+    }
+
+    /// Downmixes and resamples into the wire format so the host never has to
+    /// guess, and so a 44.1 kHz route does not arrive pitched up.
+    private func convert(_ buffer: AVAudioPCMBuffer,
+                         using converter: AVAudioConverter) {
+        let ratio = outputFormat.sampleRate / buffer.format.sampleRate
+        let capacity =
+            AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 32
+        guard let output = AVAudioPCMBuffer(pcmFormat: outputFormat,
+                                            frameCapacity: capacity) else { return }
+        var supplied = false
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, outStatus in
+            if supplied {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+        guard status != .error, output.frameLength > 0,
+              let samples = output.int16ChannelData?[0] else { return }
+        let byteCount = Int(output.frameLength) * MemoryLayout<Int16>.size
+        onSamples?(Data(bytes: samples, count: byteCount))
     }
 }
 
@@ -429,6 +553,9 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     @Published private(set) var displaySizes: [CGSize] = []
     @Published var selectedDisplay = 0
     @Published var audioEnabled = true
+    /// Off by default: the microphone never opens until the user asks for it.
+    @Published private(set) var microphoneEnabled = false
+    @Published private(set) var microphoneStatus = ""
     @Published private(set) var clipboardStatus = ""
     @Published private(set) var keyboardInputStatus = ""
     @Published private(set) var supportsTextInput = false
@@ -450,6 +577,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     let appUpdates = AppUpdateChecker()
     private var appIsActive = false
     private lazy var audioPlayer = RemoteAudioPlayer()
+    private lazy var microphone = RemoteMicrophone()
     private var activeRemoteID = ""
     private var resolutionPreferenceKey = ""
     private var remoteAppVersion = ""
@@ -811,6 +939,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
         selectedDisplay = 0
         connectionStatus = NSLocalizedString("未连接", comment: "")
         audioPlayer.endSession()
+        stopMicrophone()
         AppOrientation.endSession()
         appUpdates.checkIfNeeded()
     }
@@ -1353,6 +1482,66 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
             return
         }
         bridge.sendTouches(points)
+    }
+
+    /// Opens the phone microphone and streams it to the host.
+    ///
+    /// Consent comes first and is asked for once: the system prompt is the only
+    /// place the user can grant it, and a denial leaves the feature off instead
+    /// of retrying behind their back.
+    func toggleMicrophone() {
+        if microphoneEnabled {
+            stopMicrophone()
+            return
+        }
+        guard isConnected else {
+            microphoneStatus = NSLocalizedString("连接后才能使用麦克风", comment: "")
+            return
+        }
+        RemoteMicrophone.requestPermission { [weak self] granted in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard granted else {
+                    self.microphoneStatus = NSLocalizedString(
+                        "麦克风权限被拒绝，请在系统设置中允许 CrossDesk 使用麦克风",
+                        comment: "")
+                    return
+                }
+                self.startMicrophone()
+            }
+        }
+    }
+
+    private func startMicrophone() {
+        guard isConnected, hasNetworkConsent, !microphoneEnabled else { return }
+        microphone.onSamples = { [weak self] data in
+            guard let self, self.microphoneEnabled, self.isConnected,
+                  self.hasNetworkConsent, !self.privacyScreen.unlockNotice else { return }
+            self.bridge.sendMicrophonePCM(data)
+        }
+        // The player owns the shared session, so its category has to switch to
+        // play-and-record before the input tap can be installed at all.
+        audioPlayer.setMicrophoneActive(true)
+        guard microphone.start() else {
+            audioPlayer.setMicrophoneActive(false)
+            microphoneStatus = NSLocalizedString(
+                "麦克风启动失败，请检查系统音频设置", comment: "")
+            return
+        }
+        microphoneEnabled = true
+        microphoneStatus = ""
+    }
+
+    private func stopMicrophone() {
+        guard microphoneEnabled else { return }
+        microphone.stop()
+        microphone.onSamples = nil
+        audioPlayer.setMicrophoneActive(false)
+        microphoneEnabled = false
+    }
+
+    func clearMicrophoneStatus() {
+        microphoneStatus = ""
     }
 
     func rtcBridge(_ bridge: CrossDeskRTCBridge, didChangeIdentityStorageError hasError: Bool) {

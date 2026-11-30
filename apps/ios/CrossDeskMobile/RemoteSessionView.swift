@@ -233,6 +233,14 @@ struct RemoteSessionView: View {
         } message: {
             Text(session.remoteUpdateMessage ?? "")
         }
+        .alert(NSLocalizedString("麦克风", comment: ""), isPresented: Binding(
+            get: { !session.microphoneStatus.isEmpty },
+            set: { if !$0 { session.clearMicrophoneStatus() } }
+        )) {
+            Button(NSLocalizedString("知道了", comment: ""), role: .cancel) { session.clearMicrophoneStatus() }
+        } message: {
+            Text(session.microphoneStatus)
+        }
         .onValueChange(of: session.privacyScreen.unlockNotice) { visible in
             if visible {
                 mouseInput.releaseAll()
@@ -1307,6 +1315,17 @@ private struct FloatingSessionMenu: View {
                         action: {
                             releaseMouse()
                             session.inputMode = session.inputMode.next
+                        }
+                    )
+                    FloatingControlButton(
+                        title: session.microphoneEnabled
+                            ? NSLocalizedString("关闭麦克风", comment: "")
+                            : NSLocalizedString("麦克风", comment: ""),
+                        symbol: session.microphoneEnabled ? "mic.fill" : "mic.slash",
+                        selected: session.microphoneEnabled,
+                        action: {
+                            releaseMouse()
+                            session.toggleMicrophone()
                         }
                     )
 

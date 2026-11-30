@@ -28,6 +28,8 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>CrossDesk 需要访问本地网络，以连接同一局域网内的电脑，进行远程控制和文件传输。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>CrossDesk 需要使用麦克风，把你的声音发送到被控电脑，供其中的语音通话或游戏语音使用。默认关闭，只有你手动打开时才会录音。</string>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UIBackgroundModes</key>

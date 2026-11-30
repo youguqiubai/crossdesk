@@ -1024,6 +1024,28 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   [self sendMessage:json reliable:NO stream:crossdesk::kTouchStream];
 }
 
+- (void)sendMicrophonePCM:(NSData *)pcm {
+  if (pcm.length == 0) return;
+  const uint64_t generation = _activeControllerGeneration.load();
+  dispatch_async(_rtcQueue, ^{
+    if (![self isControllerGenerationActive:generation] ||
+        !self->_state->controller_peer)
+      return;
+    MiniRtcAudioFrame frame{};
+    frame.data = static_cast<const char *>(pcm.bytes);
+    frame.size = pcm.length;
+    const int64_t timestamp_us =
+        MiniRtcGetSystemTimeMicros(self->_state->controller_peer);
+    if (timestamp_us > 0) {
+      frame.captured_timestamp = static_cast<uint64_t>(timestamp_us);
+    }
+    // Unreliable, matching the host's own audio stream: a late voice packet is
+    // worth less than the one behind it.
+    MiniRtcSendAudioFrame(self->_state->controller_peer, &frame,
+                          crossdesk::kAudioStream);
+  });
+}
+
 - (void)sendWindowsKeyCode:(NSUInteger)keyCode isDown:(BOOL)isDown {
   [self sendMessage:KeyJSON(keyCode, isDown)
            reliable:YES

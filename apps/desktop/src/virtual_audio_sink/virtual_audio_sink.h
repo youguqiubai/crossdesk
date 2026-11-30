@@ -23,6 +23,11 @@ struct VirtualAudioSinkStatus {
   bool running = false;
   // Friendly name of the endpoint in use; empty when none was found.
   std::string device_name;
+  // True when the cable is also the system default playback device. Installing
+  // a cable makes its installer choose it as default, and every system sound
+  // then lands in the cable instead of the speakers. Callers should surface
+  // this, because it looks like "the computer lost its sound".
+  bool cable_is_default_output = false;
   uint32_t sample_rate = 0;
   uint16_t channels = 0;
   // Bytes handed to the cable, and bytes discarded because it fell behind.

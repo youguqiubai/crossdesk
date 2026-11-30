@@ -148,6 +148,30 @@ bool FindCableDevice(std::wstring* device_id, std::wstring* device_name) {
 
 }  // namespace
 
+// A cable installs itself as the default playback device, which sends every
+// system sound into the cable and leaves the speakers silent. Detecting it here
+// lets the app explain the symptom instead of letting the user think audio
+// broke.
+bool IsDefaultRenderDevice(const std::wstring& device_id) {
+  ComApartment com;
+  if (!com.usable()) return false;
+  ComPtr<IMMDeviceEnumerator> enumerator;
+  if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                              IID_PPV_ARGS(enumerator.GetAddressOf())))) {
+    return false;
+  }
+  ComPtr<IMMDevice> device;
+  if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole,
+                                                 device.GetAddressOf()))) {
+    return false;
+  }
+  LPWSTR id = nullptr;
+  if (FAILED(device->GetId(&id)) || id == nullptr) return false;
+  const bool same = device_id == id;
+  CoTaskMemFree(id);
+  return same;
+}
+
 struct VirtualAudioSinkWasapi::Impl {
   std::wstring device_id;
   std::wstring device_name;
@@ -158,6 +182,7 @@ struct VirtualAudioSinkWasapi::Impl {
   std::atomic<bool> stop{false};
   std::atomic<bool> available{false};
   std::atomic<bool> running{false};
+  std::atomic<bool> cable_is_default_output{false};
   std::atomic<uint64_t> written{0};
   std::atomic<uint64_t> dropped{0};
 
@@ -318,6 +343,7 @@ int VirtualAudioSinkWasapi::EnsureDeviceLocked() {
   std::wstring name;
   if (!FindCableDevice(&id, &name)) {
     impl_->available = false;
+    impl_->cable_is_default_output = false;
     impl_->device_id.clear();
     impl_->device_name.clear();
     impl_->device_name_utf8.clear();
@@ -328,7 +354,15 @@ int VirtualAudioSinkWasapi::EnsureDeviceLocked() {
   impl_->device_name = std::move(name);
   impl_->device_name_utf8 = Utf8FromWide(impl_->device_name);
   impl_->available = true;
+  impl_->cable_is_default_output = IsDefaultRenderDevice(impl_->device_id);
   LOG_INFO("Virtual audio sink: using '{}'", impl_->device_name_utf8);
+  if (impl_->cable_is_default_output.load()) {
+    LOG_WARN(
+        "Virtual audio sink: '{}' is the default playback device, so system "
+        "sound no longer reaches the speakers; set the default output back to "
+        "the real device",
+        impl_->device_name_utf8);
+  }
   return 0;
 }
 
@@ -389,6 +423,7 @@ VirtualAudioSinkStatus VirtualAudioSinkWasapi::Status() const {
   status.available = impl_->available.load();
   status.running = impl_->running.load();
   status.device_name = impl_->device_name_utf8;
+  status.cable_is_default_output = impl_->cable_is_default_output.load();
   status.sample_rate = status.running ? kSampleRate : 0;
   status.channels = status.running ? kChannels : 0;
   status.written_bytes = impl_->written.load();

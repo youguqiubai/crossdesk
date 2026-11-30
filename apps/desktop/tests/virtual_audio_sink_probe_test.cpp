@@ -30,10 +30,11 @@ constexpr int kChannels = 2;
 constexpr int kChunkMs = 10;
 
 void PrintStatus(const char* label, const crossdesk::VirtualAudioSinkStatus& s) {
-  std::printf("%s: available=%d running=%d device=\"%s\" rate=%u channels=%u "
-              "written=%llu dropped=%llu\n",
+  std::printf("%s: available=%d running=%d default_output=%d device=\"%s\" "
+              "rate=%u channels=%u written=%llu dropped=%llu\n",
               label, s.available ? 1 : 0, s.running ? 1 : 0,
-              s.device_name.c_str(), static_cast<unsigned>(s.sample_rate),
+              s.cable_is_default_output ? 1 : 0, s.device_name.c_str(),
+              static_cast<unsigned>(s.sample_rate),
               static_cast<unsigned>(s.channels),
               static_cast<unsigned long long>(s.written_bytes),
               static_cast<unsigned long long>(s.dropped_bytes));

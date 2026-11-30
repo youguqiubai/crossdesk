@@ -92,7 +92,10 @@ struct RemoteSessionView: View {
                                 pictureInPicture: session.pictureInPicture
                             )
 
+                            // Native touch has no pointer, so the synthesised
+                            // arrow would sit frozen at its last mouse position.
                             if let cursorPosition,
+                               session.inputMode != .passthrough,
                                session.pixelBuffer != nil {
                                 RemoteCursorOverlay(
                                     normalizedPosition: cursorPosition,

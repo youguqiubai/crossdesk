@@ -1016,7 +1016,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
           peer_ready ? 1 : 0);
   }
   if (json.empty()) return;
-  [self sendMessage:json reliable:YES stream:kMouseStream];
+  [self sendMessage:json reliable:NO stream:kTouchStream];
 }
 
 - (void)sendWindowsKeyCode:(NSUInteger)keyCode isDown:(BOOL)isDown {
@@ -1341,6 +1341,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   MiniRtcAddAudioStream(_state->controller_peer, kAudioStream);
   MiniRtcAddDataStream(_state->controller_peer, kDataStream, false);
   MiniRtcAddDataStream(_state->controller_peer, kMouseStream, true);
+  MiniRtcAddDataStream(_state->controller_peer, kTouchStream, false);
   MiniRtcAddDataStream(_state->controller_peer, kKeyboardStream, true);
   MiniRtcAddDataStream(_state->controller_peer, kControlStream, true);
   MiniRtcAddDataStream(_state->controller_peer, kFileStream, true);

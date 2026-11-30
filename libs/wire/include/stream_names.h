@@ -14,6 +14,10 @@ namespace crossdesk {
 inline constexpr char kAudioStream[] = "control_audio";
 inline constexpr char kDataStream[] = "data";
 inline constexpr char kMouseStream[] = "mouse";
+// Touch snapshots are self-contained full snapshots, so they travel on an
+// unreliable stream: waiting for an acknowledgement per finger movement added a
+// round trip to every scroll.
+inline constexpr char kTouchStream[] = "touch";
 inline constexpr char kKeyboardStream[] = "keyboard";
 inline constexpr char kControlStream[] = "control_data";
 // MiniRTC's reliable WebRTC control channel uses this legacy callback source.

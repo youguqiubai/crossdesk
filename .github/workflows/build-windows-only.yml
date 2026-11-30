@@ -154,21 +154,28 @@ jobs:
 
       # The probe is not part of the app bundle, so nothing else compiles it.
       # Running it here proves the WASAPI discovery path builds and survives a
-      # machine with no virtual cable. The probe exits 2 for "no cable found",
-      # but `xmake r` reports its own status instead of forwarding it, so the
-      # assertion is on the probe's verdict rather than on an exit code.
+      # machine with no virtual cable. The executable is called directly rather
+      # than through `xmake r`: xmake reports its own status instead of the
+      # program's, and the runner turns a leftover LASTEXITCODE into the step
+      # result even when every assertion passed.
       - name: Smoke test virtual audio sink probe
         shell: pwsh
         run: |
           xmake b -vy virtual_audio_sink_probe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $out = (xmake r virtual_audio_sink_probe 2>&1 | Out-String)
+          $exe = "build\windows\x64\release\virtual_audio_sink_probe.exe"
+          if (-not (Test-Path $exe)) {
+            Write-Error "probe binary was not produced"
+            exit 1
+          }
+          $out = (& $exe 2>&1 | Out-String)
           Write-Host $out
           if ($out -notmatch "no virtual cable found") {
             Write-Error "probe did not report the expected missing-cable result"
             exit 1
           }
           Write-Host "probe reported the expected missing-cable result"
+          exit 0
 
       - name: Package
         shell: pwsh

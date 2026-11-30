@@ -279,6 +279,14 @@ void PeerEventHandler::OnReceiveAudioBuffer(
   auto callback = handler->EnterCallback();
   if (!callback || !handler->DataAllowed()) return;
   GuiRuntime* runtime = &handler->owner_;
+  // Only the host injects the controller's voice into a local microphone. As a
+  // controller this same callback carries the host's own sound, which belongs
+  // on the speakers and must never be routed into the cable. The cable path is
+  // also independent of a local listener, so it runs before the playback-only
+  // early return below.
+  if (runtime->is_server_mode_) {
+    runtime->devices_.WriteRemoteMic(data, size);
+  }
   if (runtime->unattended_host_) {
     return;
   }

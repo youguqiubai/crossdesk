@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -26,6 +27,7 @@
 #include "features/input/remote_mouse_buttons.h"
 #include "screen_sharing_power.h"
 #include "speaker_capture_controller.h"
+#include "virtual_audio_sink/virtual_audio_sink.h"
 
 struct SDL_AudioStream;
 
@@ -92,6 +94,16 @@ public:
   void ClearAudio(const std::string& remote_id);
   void PushAudio(const std::string& remote_id, const char *data, size_t size);
 
+  // Feeds the controller's microphone into a virtual audio cable the user
+  // installed, so host applications can use it as a microphone. Discovery runs
+  // once per session on a background thread; until it finishes, frames are
+  // dropped rather than stalling the transport thread. A machine without a
+  // cable simply never starts.
+  void WriteRemoteMic(const char* data, size_t size);
+  // Stops feeding the cable. Called when the last peer stops needing audio.
+  void StopRemoteMic();
+  VirtualAudioSinkStatus RemoteMicStatus() const;
+
   bool SupportsTextInput() const;
   bool SendTextCommand(const std::string& text);
   bool SendKeyboardCommand(int key_code, bool is_down, uint32_t scan_code,
@@ -127,6 +139,18 @@ private:
   uint32_t output_device_ = 0;
   std::unordered_map<std::string, SDL_AudioStream*> output_streams_;
   std::chrono::steady_clock::time_point next_audio_output_retry_{};
+  // Controller microphone feeding a virtual cable. The probe runs once per
+  // session because installing the cable mid-session is rare and re-enumerating
+  // on every frame would be wasteful.
+  //   0 idle, 1 probing, 2 streaming, 3 no cable installed
+  std::atomic<int> remote_mic_state_{0};
+  std::thread remote_mic_probe_;
+  // Guards remote_mic_probe_ only. The probe thread never takes this lock, so
+  // it is safe to join while holding it; a single mutex for both the thread
+  // and the sink would deadlock against the thread's own final lock.
+  mutable std::mutex remote_mic_thread_mutex_;
+  mutable std::mutex remote_mic_mutex_;
+  std::unique_ptr<VirtualAudioSink> remote_mic_sink_;
   ScreenCapturerFactory *screen_capturer_factory_ = nullptr;
   ScreenCapturer *screen_capturer_ = nullptr;
   ScreenSharingPower screen_sharing_power_;

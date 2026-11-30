@@ -20,6 +20,7 @@
 #include "rd_log.h"
 #include "runtime/gui_runtime.h"
 #include "speaker_capturer_factory.h"
+#include "virtual_audio_sink/virtual_audio_sink_factory.h"
 #if defined(__linux__) && !defined(__OHOS__)
 #include "platform/linux/screen_capturer/screen_capturer_linux.h"
 #endif
@@ -62,7 +63,11 @@ SessionDeviceManager::SessionDeviceManager(GuiRuntime &owner)
                   });
           }) {}
 
-SessionDeviceManager::~SessionDeviceManager() { speaker_capture_.Shutdown(); }
+SessionDeviceManager::~SessionDeviceManager() {
+  speaker_capture_.Shutdown();
+  // Joins the discovery thread before any member it touches is destroyed.
+  StopRemoteMic();
+}
 
 #ifdef _WIN32
 bool SessionDeviceManager::OwnsNativeCursor() const {
@@ -697,7 +702,13 @@ void SessionDeviceManager::ClearAudio(const std::string& remote_id) {
   output_streams_.erase(found);
   // An open SDL playback device can keep the Windows audio driver active even
   // without queued samples. Release it when no peer needs playback anymore.
-  if (output_streams_.empty()) DestroyAudioOutput();
+  if (output_streams_.empty()) {
+    DestroyAudioOutput();
+    // The last peer stopped receiving audio, so stop feeding the cable as
+    // well; otherwise the host's microphone keeps reporting silence and some
+    // voice applications stay in "transmitting" state.
+    StopRemoteMic();
+  }
 }
 
 void SessionDeviceManager::PushAudio(const std::string& remote_id,
@@ -728,6 +739,72 @@ void SessionDeviceManager::PushAudio(const std::string& remote_id,
     LOG_ERROR("Failed to push audio data: {}", SDL_GetError());
     ClearAudio(remote_id);
   }
+}
+
+void SessionDeviceManager::WriteRemoteMic(const char* data, size_t size) {
+  if (data == nullptr || size == 0) return;
+  const int state = remote_mic_state_.load(std::memory_order_acquire);
+  if (state == 0) {
+    // Device enumeration takes tens of milliseconds. Doing it here would stall
+    // the transport thread that just delivered an audio frame, so it runs on
+    // its own thread and this frame is simply dropped.
+    int expected = 0;
+    if (remote_mic_state_.compare_exchange_strong(expected, 1,
+                                                  std::memory_order_acq_rel)) {
+      std::lock_guard<std::mutex> thread_lock(remote_mic_thread_mutex_);
+      // A previous session's probe finished before the state was reset, so its
+      // thread object is already reaped here.
+      if (remote_mic_probe_.joinable()) remote_mic_probe_.join();
+      remote_mic_probe_ = std::thread([this] {
+        std::unique_ptr<VirtualAudioSink> sink(
+            VirtualAudioSinkFactory::Create());
+        const bool ready = sink && sink->Init() == 0 && sink->Start() == 0;
+        if (!ready && sink) sink->Destroy();
+        {
+          std::lock_guard<std::mutex> lock(remote_mic_mutex_);
+          if (ready) remote_mic_sink_ = std::move(sink);
+        }
+        remote_mic_state_.store(ready ? 2 : 3, std::memory_order_release);
+        if (ready) {
+          LOG_INFO("Remote microphone streaming into the virtual cable");
+        } else {
+          LOG_INFO("Remote microphone disabled: no virtual audio cable installed");
+        }
+      });
+      return;
+    }
+    return;
+  }
+  if (state != 2) return;
+  std::lock_guard<std::mutex> lock(remote_mic_mutex_);
+  if (remote_mic_sink_) {
+    remote_mic_sink_->Write(reinterpret_cast<const unsigned char*>(data), size);
+  }
+}
+
+void SessionDeviceManager::StopRemoteMic() {
+  {
+    std::lock_guard<std::mutex> thread_lock(remote_mic_thread_mutex_);
+    if (remote_mic_probe_.joinable()) remote_mic_probe_.join();
+  }
+  std::unique_ptr<VirtualAudioSink> sink;
+  {
+    std::lock_guard<std::mutex> lock(remote_mic_mutex_);
+    sink = std::move(remote_mic_sink_);
+  }
+  if (sink) {
+    sink->Stop();
+    sink->Destroy();
+  }
+  // Back to idle so the next session probes again: the user may have installed
+  // or removed the cable in between.
+  remote_mic_state_.store(0, std::memory_order_release);
+}
+
+VirtualAudioSinkStatus SessionDeviceManager::RemoteMicStatus() const {
+  std::lock_guard<std::mutex> lock(remote_mic_mutex_);
+  if (remote_mic_sink_) return remote_mic_sink_->Status();
+  return {};
 }
 
 void SessionDeviceManager::UpdateInteractions() {

@@ -451,6 +451,25 @@ function setup_targets()
             add_includedirs("apps/desktop/src/platform/linux/speaker_capturer")
         end
 
+    -- Controller microphone into a virtual audio cable the user installed.
+    -- No endpoint is created here: see the header for why that is a product
+    -- decision (Microsoft-signed kernel driver) rather than a code one.
+    target("virtual_audio_sink")
+        set_kind("object")
+        add_deps("rd_log")
+        add_includedirs("apps/desktop/src", {public = true})
+        add_files("apps/desktop/src/virtual_audio_sink/*.cpp")
+        if is_os("windows") then
+            add_files("apps/desktop/src/platform/windows/virtual_audio_sink/*.cpp")
+            add_syslinks("Ole32", {public = true})
+        end
+
+    target("virtual_audio_sink_probe")
+        set_kind("binary")
+        set_default(false)
+        add_deps("virtual_audio_sink")
+        add_files("apps/desktop/tests/virtual_audio_sink_probe_test.cpp")
+
     target("device_controller")
         set_kind("object")
         add_deps("rd_log", "desktop_common", "crossdesk_wire")
@@ -697,6 +716,7 @@ function setup_targets()
         add_deps("rd_log", "desktop_common", "assets", "config_center", "minirtc",
             "single_instance",
             "path_manager", "screen_capturer", "speaker_capturer",
+            "virtual_audio_sink",
             "device_controller", "thumbnail", "version_checker", "tools",
             "crossdesk_wire", "crossdesk_file_browser", "privacy", "crossdesk_ui")
         add_files("apps/desktop/src/gui/render.cpp", "apps/desktop/src/gui/application/gui_application.cpp",

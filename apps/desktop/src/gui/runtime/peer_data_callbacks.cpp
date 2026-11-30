@@ -371,6 +371,16 @@ void PeerEventHandler::OnReceiveDataBuffer(
             bound_peer, wire_id.data(), wire_id.size(),
             static_cast<MiniRtcVideoQuality>(settings.quality), settings.frame_rate,
             static_cast<MiniRtcVideoDegradationPreference>(settings.preference)) == 0;
+    // The quality tier alone left the encoder on the congestion controller's
+    // six-megabit starting estimate, which cannot carry 1440p60. Give each tier
+    // an explicit ceiling so a fast link is not held back by the initial guess.
+    if (remote_action.vs.accepted) {
+      const int ceiling = settings.quality >= 2 ? 20000000
+                          : settings.quality == 1 ? 10000000
+                                                  : 4000000;
+      MiniRtcUpdateVideoBitrateLimit(bound_peer, wire_id.data(), wire_id.size(),
+                                     ceiling);
+    }
     LOG_INFO(
         "Video settings: source={} request={} quality={} fps={} preference={} "
         "accepted={}",

@@ -378,8 +378,11 @@ void PeerEventHandler::OnReceiveDataBuffer(
       const int ceiling = settings.quality >= 2 ? 20000000
                           : settings.quality == 1 ? 10000000
                                                   : 4000000;
-      MiniRtcUpdateVideoBitrateLimit(bound_peer, wire_id.data(), wire_id.size(),
-                                     ceiling);
+      const int limit_result =
+          MiniRtcUpdateVideoBitrateLimit(bound_peer, wire_id.data(),
+                                         wire_id.size(), ceiling);
+      LOG_INFO("Video bitrate ceiling: quality={} limit_bps={} result={}",
+               settings.quality, ceiling, limit_result);
     }
     LOG_INFO(
         "Video settings: source={} request={} quality={} fps={} preference={} "

@@ -11,6 +11,7 @@
 
 #include "nv12_scaler.h"
 #include "platform/video_renderer.h"
+#include "rd_log.h"
 #include "runtime/gui_runtime.h"
 #include "runtime/peer_event_handler.h"
 

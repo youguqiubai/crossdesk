@@ -362,7 +362,20 @@ final class RemoteTouchSurface: UIView, UIGestureRecognizerDelegate {
         addGestureRecognizer(hover)
 
         touchRecognizers = [tap, rightTap, drag, heldDrag, pinch, trackpadPinch, wheel, threeFingerPan]
-        startIdleReleaseTimer()
+    }
+
+    /// The timer follows window membership rather than being started in init.
+    /// SwiftUI can build several surfaces across updates, and a timer started in
+    /// init kept running on every abandoned instance: one lift produced six
+    /// empty snapshots instead of one.
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            idleReleaseTimer?.invalidate()
+            idleReleaseTimer = nil
+        } else {
+            startIdleReleaseTimer()
+        }
     }
 
     required init?(coder: NSCoder) {

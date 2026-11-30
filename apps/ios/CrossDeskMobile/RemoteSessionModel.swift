@@ -391,12 +391,19 @@ private final class RemoteMicrophone {
     private let engine = AVAudioEngine()
     private let queue = DispatchQueue(label: "cn.crossdesk.mobile.mic")
     private var running = false
-    private let outputFormat = AVAudioFormat(commonFormat: .pcmFormatInt16,
+    private static let outputFormat = AVAudioFormat(commonFormat: .pcmFormatInt16,
                                              sampleRate: 48_000,
                                              channels: 1,
                                              interleaved: true)!
+    // The Opus encoder in minirtc accepts exactly one 10 ms frame per call and
+    // rejects anything else, so the callback rate of the audio engine must not
+    // decide the packet size. Samples accumulate here and leave in 480-sample
+    // units; the remainder waits for the next buffer.
+    private static let samplesPerPacket = 480
+    private var pending = Data()
 
-    /// Called on the capture thread with interleaved little-endian Int16.
+    /// Receives whole encoder frames (480 samples, 960 bytes) on the capture
+    /// queue.
     var onSamples: ((Data) -> Void)?
 
     static func requestPermission(_ completion: @escaping (Bool) -> Void) {
@@ -421,13 +428,19 @@ private final class RemoteMicrophone {
             // Swift cannot catch. Bail out before touching the node.
             guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
                   let converter = AVAudioConverter(from: inputFormat,
-                                                   to: outputFormat) else {
+                                                   to: Self.outputFormat) else {
                 return
             }
             input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) {
                 [weak self] buffer, _ in
-                self?.convert(buffer, using: converter)
+                // The tap buffer is only valid inside this callback, so convert
+                // here and hand the copied bytes to the serial queue that owns
+                // the packet buffer.
+                guard let self,
+                      let chunk = Self.convert(buffer, using: converter) else { return }
+                self.queue.async { self.ingest(chunk) }
             }
+            pending.removeAll(keepingCapacity: true)
             do {
                 try engine.start()
                 running = true
@@ -445,18 +458,20 @@ private final class RemoteMicrophone {
             running = false
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
+            pending.removeAll(keepingCapacity: false)
         }
     }
 
     /// Downmixes and resamples into the wire format so the host never has to
-    /// guess, and so a 44.1 kHz route does not arrive pitched up.
-    private func convert(_ buffer: AVAudioPCMBuffer,
-                         using converter: AVAudioConverter) {
+    /// guess, and so a 44.1 kHz route does not arrive pitched up. Runs on the
+    /// capture thread and touches no shared state.
+    private static func convert(_ buffer: AVAudioPCMBuffer,
+                                using converter: AVAudioConverter) -> Data? {
         let ratio = outputFormat.sampleRate / buffer.format.sampleRate
         let capacity =
             AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 32
         guard let output = AVAudioPCMBuffer(pcmFormat: outputFormat,
-                                            frameCapacity: capacity) else { return }
+                                            frameCapacity: capacity) else { return nil }
         var supplied = false
         var error: NSError?
         let status = converter.convert(to: output, error: &error) { _, outStatus in
@@ -469,9 +484,28 @@ private final class RemoteMicrophone {
             return buffer
         }
         guard status != .error, output.frameLength > 0,
-              let samples = output.int16ChannelData?[0] else { return }
+              let samples = output.int16ChannelData?[0] else { return nil }
         let byteCount = Int(output.frameLength) * MemoryLayout<Int16>.size
-        onSamples?(Data(bytes: samples, count: byteCount))
+        return Data(bytes: samples, count: byteCount)
+    }
+
+    /// Queues converted audio and emits whole encoder frames. Runs on `queue`,
+    /// which keeps `pending` away from the capture thread.
+    private func ingest(_ chunk: Data) {
+        pending.append(chunk)
+
+        // One second of audio is already far beyond any useful latency, so a
+        // stalled consumer is dropped rather than allowed to grow the buffer.
+        if pending.count > 96_000 {
+            pending.removeAll(keepingCapacity: true)
+            return
+        }
+
+        let packetBytes = Self.samplesPerPacket * MemoryLayout<Int16>.size
+        while pending.count >= packetBytes {
+            onSamples?(Data(pending.prefix(packetBytes)))
+            pending.removeFirst(packetBytes)
+        }
     }
 }
 

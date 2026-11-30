@@ -285,7 +285,10 @@ std::string MouseJSON(float x, float y, int wheel, int flag) {
 std::string TouchJSON(NSArray<NSNumber *> *points) {
   const NSUInteger count =
       std::min<NSUInteger>(points.count / 3, kMaxTouchPoints);
-  if (count == 0) return {};
+  // An empty snapshot must still be sent. It is the only signal that every
+  // finger lifted: without it the host keeps the contact alive, the next touch
+  // arrives as an update instead of a fresh press, and Windows keeps scrolling
+  // whichever container the first touch landed in.
 
   // Built by hand instead of through RemoteAction::to_json. On this toolchain
   // the serialiser emitted {"touch":{"p":[]}} even though the snapshot held a

@@ -100,6 +100,9 @@ public:
   // dropped rather than stalling the transport thread. A machine without a
   // cable simply never starts.
   void WriteRemoteMic(const char* data, size_t size);
+  // Finds the cable without waiting for audio, so the settings page can report
+  // the device state before a session exists.
+  void EnsureRemoteMicProbed();
   // Stops feeding the cable. Called when the last peer stops needing audio.
   void StopRemoteMic();
   VirtualAudioSinkStatus RemoteMicStatus() const;
@@ -156,6 +159,7 @@ private:
   mutable std::mutex remote_mic_mutex_;
   std::unique_ptr<VirtualAudioSink> remote_mic_sink_;
   std::atomic<bool> remote_mic_local_playback_{true};
+  std::atomic<bool> remote_mic_started_{false};
   ScreenCapturerFactory *screen_capturer_factory_ = nullptr;
   ScreenCapturer *screen_capturer_ = nullptr;
   ScreenSharingPower screen_sharing_power_;

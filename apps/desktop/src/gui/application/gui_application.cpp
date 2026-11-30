@@ -1432,6 +1432,9 @@ void GuiApplication::InitializeModules() {
     return;
   }
   devices_.Initialize();
+  // Find the virtual cable now rather than on the first audio frame, so the
+  // settings page can report the device before any session exists.
+  devices_.EnsureRemoteMicProbed();
   CreateConnectionPeer();
   modules_inited_ = true;
 }
@@ -1644,6 +1647,11 @@ void GuiApplication::InitializeSystemTray() {
     }
     show_window();
     ui_->main->set_settings_open(true);
+    // The toggle's two-way binding initialises from the widget default when the
+    // dialog is first built, which would overwrite the value seeded at startup.
+    // Re-apply it once the dialog exists.
+    ui_->main->set_remote_mic_local_playback(
+        config_center_->IsRemoteMicLocalPlayback());
   };
   auto exit_app = [this] {
     exit_ = true;

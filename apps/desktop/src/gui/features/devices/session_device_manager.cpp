@@ -67,6 +67,11 @@ SessionDeviceManager::~SessionDeviceManager() {
   speaker_capture_.Shutdown();
   // Joins the discovery thread before any member it touches is destroyed.
   StopRemoteMic();
+  std::lock_guard<std::mutex> lock(remote_mic_mutex_);
+  if (remote_mic_sink_) {
+    remote_mic_sink_->Destroy();
+    remote_mic_sink_.reset();
+  }
 }
 
 #ifdef _WIN32
@@ -741,45 +746,56 @@ void SessionDeviceManager::PushAudio(const std::string& remote_id,
   }
 }
 
-void SessionDeviceManager::WriteRemoteMic(const char* data, size_t size) {
-  if (data == nullptr || size == 0) return;
-  const int state = remote_mic_state_.load(std::memory_order_acquire);
-  if (state == 0) {
-    // Device enumeration takes tens of milliseconds. Doing it here would stall
-    // the transport thread that just delivered an audio frame, so it runs on
-    // its own thread and this frame is simply dropped.
-    int expected = 0;
-    if (remote_mic_state_.compare_exchange_strong(expected, 1,
-                                                  std::memory_order_acq_rel)) {
-      std::lock_guard<std::mutex> thread_lock(remote_mic_thread_mutex_);
-      // A previous session's probe finished before the state was reset, so its
-      // thread object is already reaped here.
-      if (remote_mic_probe_.joinable()) remote_mic_probe_.join();
-      remote_mic_probe_ = std::thread([this] {
-        std::unique_ptr<VirtualAudioSink> sink(
-            VirtualAudioSinkFactory::Create());
-        const bool ready = sink && sink->Init() == 0 && sink->Start() == 0;
-        if (!ready && sink) sink->Destroy();
-        {
-          std::lock_guard<std::mutex> lock(remote_mic_mutex_);
-          if (ready) remote_mic_sink_ = std::move(sink);
-        }
-        remote_mic_state_.store(ready ? 2 : 3, std::memory_order_release);
-        if (ready) {
-          LOG_INFO("Remote microphone streaming into the virtual cable");
-        } else {
-          LOG_INFO("Remote microphone disabled: no virtual audio cable installed");
-        }
-      });
-      return;
-    }
+void SessionDeviceManager::EnsureRemoteMicProbed() {
+  int expected = 0;
+  if (!remote_mic_state_.compare_exchange_strong(expected, 1,
+                                                std::memory_order_acq_rel)) {
     return;
   }
-  if (state != 2) return;
-  std::lock_guard<std::mutex> lock(remote_mic_mutex_);
-  if (remote_mic_sink_) {
-    remote_mic_sink_->Write(reinterpret_cast<const unsigned char*>(data), size);
+  std::lock_guard<std::mutex> thread_lock(remote_mic_thread_mutex_);
+  // A previous session's probe finished before the state was reset, so its
+  // thread object is already reaped here.
+  if (remote_mic_probe_.joinable()) remote_mic_probe_.join();
+  remote_mic_probe_ = std::thread([this] {
+    std::unique_ptr<VirtualAudioSink> sink(VirtualAudioSinkFactory::Create());
+    // Discovery only. Opening the endpoint here would keep the cable busy
+    // through a session that never carries voice.
+    const bool ready = sink && sink->Init() == 0;
+    if (!ready && sink) sink->Destroy();
+    {
+      std::lock_guard<std::mutex> lock(remote_mic_mutex_);
+      if (ready) remote_mic_sink_ = std::move(sink);
+    }
+    remote_mic_state_.store(ready ? 2 : 3, std::memory_order_release);
+    if (ready) {
+      LOG_INFO("Remote microphone ready: virtual cable found");
+    } else {
+      LOG_INFO("Remote microphone disabled: no virtual audio cable installed");
+    }
+  });
+}
+
+void SessionDeviceManager::WriteRemoteMic(const char* data, size_t size) {
+  if (data == nullptr || size == 0) return;
+  if (remote_mic_state_.load(std::memory_order_acquire) == 0) {
+    EnsureRemoteMicProbed();
+    return;
   }
+  if (remote_mic_state_.load(std::memory_order_acquire) != 2) return;
+  std::lock_guard<std::mutex> lock(remote_mic_mutex_);
+  if (!remote_mic_sink_) return;
+  if (!remote_mic_sink_->Status().running) {
+    // First frame after discovery: open the endpoint now. One attempt only, so
+    // a cable that refuses to open does not cost a device call per frame.
+    if (remote_mic_started_.exchange(true, std::memory_order_acq_rel)) return;
+    if (remote_mic_sink_->Start() != 0) {
+      remote_mic_state_.store(3, std::memory_order_release);
+      LOG_INFO("Remote microphone disabled: failed to open the virtual cable");
+      return;
+    }
+    LOG_INFO("Remote microphone streaming into the virtual cable");
+  }
+  remote_mic_sink_->Write(reinterpret_cast<const unsigned char*>(data), size);
 }
 
 void SessionDeviceManager::StopRemoteMic() {
@@ -787,18 +803,16 @@ void SessionDeviceManager::StopRemoteMic() {
     std::lock_guard<std::mutex> thread_lock(remote_mic_thread_mutex_);
     if (remote_mic_probe_.joinable()) remote_mic_probe_.join();
   }
-  std::unique_ptr<VirtualAudioSink> sink;
-  {
-    std::lock_guard<std::mutex> lock(remote_mic_mutex_);
-    sink = std::move(remote_mic_sink_);
+  std::lock_guard<std::mutex> lock(remote_mic_mutex_);
+  if (remote_mic_sink_ && remote_mic_sink_->Status().running) {
+    remote_mic_sink_->Stop();
+    LOG_INFO("Remote microphone stopped");
   }
-  if (sink) {
-    sink->Stop();
-    sink->Destroy();
-  }
-  // Back to idle so the next session probes again: the user may have installed
-  // or removed the cable in between.
-  remote_mic_state_.store(0, std::memory_order_release);
+  remote_mic_started_.store(false, std::memory_order_release);
+  // Keep the discovered device: the next session should not pay for another
+  // enumeration. Without one, fall back to idle so a later session probes again
+  // in case the user installed a cable in between.
+  remote_mic_state_.store(remote_mic_sink_ ? 2 : 0, std::memory_order_release);
 }
 
 void SessionDeviceManager::SetRemoteMicLocalPlayback(bool enabled) {

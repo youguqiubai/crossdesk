@@ -152,6 +152,18 @@ jobs:
           xmake f --CROSSDESK_VERSION=${{ env.VERSION_NUM }} --USE_CUDA=true -y
           xmake b -vy crossdesk
 
+      # The probe is not part of the app bundle, so nothing else compiles it.
+      # Running it here proves the WASAPI discovery path builds and survives a
+      # machine with no virtual cable: exit code 2 means "no cable found", which
+      # is the expected result on a runner.
+      - name: Smoke test virtual audio sink probe
+        shell: pwsh
+        run: |
+          xmake b -vy virtual_audio_sink_probe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          xmake r virtual_audio_sink_probe
+          if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 2) { exit $LASTEXITCODE }
+
       - name: Package
         shell: pwsh
         run: |

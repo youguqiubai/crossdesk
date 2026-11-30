@@ -1,6 +1,7 @@
 #include <libyuv.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <memory>
@@ -279,6 +280,13 @@ void PeerEventHandler::OnReceiveAudioBuffer(
   auto callback = handler->EnterCallback();
   if (!callback || !handler->DataAllowed()) return;
   GuiRuntime* runtime = &handler->owner_;
+  // The audio receive path had no logging at all, which makes "the controller
+  // sends nothing" and "we drop it" indistinguishable. Report the first frame
+  // once per process: the cheapest evidence that this direction works.
+  static std::atomic<uint32_t> received_frames{0};
+  if (received_frames.fetch_add(1) == 0) {
+    LOG_INFO("First audio frame from the controller: size={}", size);
+  }
   // Only the host injects the controller's voice into a local microphone. As a
   // controller this same callback carries the host's own sound, which belongs
   // on the speakers and must never be routed into the cable. The cable path is

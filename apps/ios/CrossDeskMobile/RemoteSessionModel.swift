@@ -578,6 +578,9 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     private var appIsActive = false
     private lazy var audioPlayer = RemoteAudioPlayer()
     private lazy var microphone = RemoteMicrophone()
+    // Logs once per activation instead of per frame: the capture callback runs
+    // at the buffer rate and would flood the device log.
+    private var microphoneLoggedFirstFrame = false
     private var activeRemoteID = ""
     private var resolutionPreferenceKey = ""
     private var remoteAppVersion = ""
@@ -1513,23 +1516,34 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     }
 
     private func startMicrophone() {
-        guard isConnected, hasNetworkConsent, !microphoneEnabled else { return }
+        guard isConnected, hasNetworkConsent, !microphoneEnabled else {
+            NSLog("[CrossDesk] microphone blocked connected=%d consent=%d enabled=%d",
+                  isConnected ? 1 : 0, hasNetworkConsent ? 1 : 0, microphoneEnabled ? 1 : 0)
+            return
+        }
         microphone.onSamples = { [weak self] data in
             guard let self, self.microphoneEnabled, self.isConnected,
                   self.hasNetworkConsent, !self.privacyScreen.unlockNotice else { return }
+            if !self.microphoneLoggedFirstFrame {
+                self.microphoneLoggedFirstFrame = true
+                NSLog("[CrossDesk] microphone first frame bytes=%d", data.count)
+            }
             self.bridge.sendMicrophonePCM(data)
         }
         // The player owns the shared session, so its category has to switch to
         // play-and-record before the input tap can be installed at all.
         audioPlayer.setMicrophoneActive(true)
         guard microphone.start() else {
+            NSLog("[CrossDesk] microphone start failed")
             audioPlayer.setMicrophoneActive(false)
             microphoneStatus = NSLocalizedString(
                 "麦克风启动失败，请检查系统音频设置", comment: "")
             return
         }
         microphoneEnabled = true
+        microphoneLoggedFirstFrame = false
         microphoneStatus = ""
+        NSLog("[CrossDesk] microphone started")
     }
 
     private func stopMicrophone() {
@@ -1538,6 +1552,8 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
         microphone.onSamples = nil
         audioPlayer.setMicrophoneActive(false)
         microphoneEnabled = false
+        microphoneLoggedFirstFrame = false
+        NSLog("[CrossDesk] microphone stopped")
     }
 
     func clearMicrophoneStatus() {

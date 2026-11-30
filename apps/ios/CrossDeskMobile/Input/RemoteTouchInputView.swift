@@ -252,6 +252,13 @@ final class RemoteTouchSurface: UIView, UIGestureRecognizerDelegate {
     private var activeTouches: [ObjectIdentifier: (id: Int, point: CGPoint)] = [:]
     private var nextTouchID = 0
     private var publishLogCounter = 0
+    /// Set while the host believes at least one contact is down. A timer clears
+    /// it when the surface goes quiet, because ending a touch through
+    /// touchesEnded turned out to be unreliable: the lift signal never reached
+    /// the host, which kept its contacts alive and kept scrolling the container
+    /// the first touch landed in.
+    private var hostHasContact = false
+    private var idleReleaseTimer: Timer?
 
     private var fallbackCursorPoint: (Float, Float) = (0.5, 0.5)
     private var relativeCursorPoint: (Float, Float) {
@@ -355,6 +362,7 @@ final class RemoteTouchSurface: UIView, UIGestureRecognizerDelegate {
         addGestureRecognizer(hover)
 
         touchRecognizers = [tap, rightTap, drag, heldDrag, pinch, trackpadPinch, wheel, threeFingerPan]
+        startIdleReleaseTimer()
     }
 
     required init?(coder: NSCoder) {
@@ -497,7 +505,31 @@ final class RemoteTouchSurface: UIView, UIGestureRecognizerDelegate {
         if publishLogCounter % 60 == 1 {
             NSLog("[CrossDesk] publish n=%d", payload.count / 3)
         }
+        hostHasContact = !payload.isEmpty
         onTouches?(payload)
+    }
+
+    /// Releases the host's contacts once the surface has been quiet briefly.
+    ///
+    /// touchesEnded is the natural place to send the final empty snapshot, but
+    /// empirical logs showed it never reached the host in this view: the
+    /// controller kept reporting a live contact and Windows kept scrolling the
+    /// container under the very first touch. The timer makes the lift explicit
+    /// regardless of how the gesture ended.
+    private func startIdleReleaseTimer() {
+        idleReleaseTimer?.invalidate()
+        idleReleaseTimer = Timer.scheduledTimer(withTimeInterval: 0.12,
+                                                repeats: true) { [weak self] _ in
+            guard let self, self.inputMode == .passthrough else { return }
+            guard self.activeTouches.isEmpty, self.hostHasContact else { return }
+            self.hostHasContact = false
+            NSLog("[CrossDesk] publish idle release")
+            self.onTouches?([])
+        }
+    }
+
+    deinit {
+        idleReleaseTimer?.invalidate()
     }
 
     /// Map a USB HID usage to a Windows virtual-key code. iPadOS delivers

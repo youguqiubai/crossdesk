@@ -758,6 +758,10 @@ export component MainWindow inherits Window {
     in-out property <bool> lan-listen-all-draft: true;
     in property <string> settings-save-error;
     in-out property <bool> force-relay-enabled: false;
+    // Remote microphone: status line plus whether the host also plays the
+    // controller's voice on its own speakers.
+    in-out property <bool> remote-mic-local-playback: true;
+    in property <string> remote-mic-status: "";
     in-out property <bool> self-hosted-enabled: false;
     in-out property <bool> autostart-enabled: false;
     in property <bool> autostart-available: true;
@@ -3035,6 +3039,24 @@ export component MainWindow inherits Window {
                                 hover-changed(show, px, py) => {
                                     root.update-toggle-hint(UiStrings.pause-video-when-minimized-hint, show, px, py);
                                 }
+                            }
+                        }
+                        SettingsGroup {
+                            title: "远端麦克风"; rows: 2;
+                            SettingsRow {
+                                label: "虚拟声卡";
+                                Text {
+                                    x: 140px; width: parent.width - 152px;
+                                    height: parent.height;
+                                    text: root.remote-mic-status;
+                                    color: #718096; font-size: 11px;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center; overflow: elide;
+                                }
+                            }
+                            SettingsToggleRow {
+                                label: "本机同时外放"; divider: false;
+                                checked <=> root.remote-mic-local-playback;
                             }
                         }
                         SettingsGroup {

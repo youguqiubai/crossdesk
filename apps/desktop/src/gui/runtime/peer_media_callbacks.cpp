@@ -299,6 +299,11 @@ void PeerEventHandler::OnReceiveAudioBuffer(
   if (runtime->unattended_host_) {
     return;
   }
+  // When the cable is the only consumer the user asked for, playing the same
+  // voice on the host's speakers adds echo and lets the room hear the call.
+  if (!runtime->devices_.ShouldPlayRemoteAudioLocally()) {
+    return;
+  }
 
   std::lock_guard delivery_lock(runtime->audio_delivery_mutex_);
   const auto session =

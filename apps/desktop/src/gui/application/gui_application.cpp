@@ -1709,6 +1709,8 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
         main->global<ui::LanStrings>().invoke_error_message(UiText(error.what())));
   }
   main->set_force_relay_enabled(config_center_->IsForceRelay());
+  devices_.SetRemoteMicLocalPlayback(config_center_->IsRemoteMicLocalPlayback());
+  main->set_remote_mic_local_playback(config_center_->IsRemoteMicLocalPlayback());
   main->set_self_hosted_enabled(enable_self_hosted_);
 #ifdef _WIN32
   // The machine setting can also be changed by the CLI or another admin.
@@ -2630,6 +2632,32 @@ void GuiApplication::Tick() {
     return;
   }
   PollDiagnosticExport();
+  // The settings dialog reports the virtual cable state. Querying it takes a
+  // lock, so refresh at 2 Hz instead of every frame.
+  {
+    static uint64_t last_remote_mic_status_ms = 0;
+    static std::string last_remote_mic_status_text;
+    const uint64_t now_ms = SDL_GetTicks();
+    if (now_ms - last_remote_mic_status_ms >= 500) {
+      last_remote_mic_status_ms = now_ms;
+      const VirtualAudioSinkStatus mic = devices_.RemoteMicStatus();
+      std::string text;
+      if (!mic.available) {
+        text = "未检测到虚拟声卡";
+      } else if (mic.running) {
+        text = "运行中 · " + mic.device_name;
+        if (mic.cable_is_default_output) {
+          text += " · 请把默认输出改回扬声器";
+        }
+      } else {
+        text = "已就绪 · " + mic.device_name;
+      }
+      if (text != last_remote_mic_status_text) {
+        last_remote_mic_status_text = text;
+        ui_->main->set_remote_mic_status(UiText(text));
+      }
+    }
+  }
 #ifdef _WIN32
   TickLocalHost();
 #endif
@@ -5116,6 +5144,8 @@ bool GuiApplication::SaveSettingsFromUi(bool gallery_window) {
           video_encode_format_button_value_));
   config_center_->SetForceRelay(main->get_force_relay_enabled());
   main->set_force_relay_enabled(config_center_->IsForceRelay());
+  config_center_->SetRemoteMicLocalPlayback(main->get_remote_mic_local_playback());
+  devices_.SetRemoteMicLocalPlayback(config_center_->IsRemoteMicLocalPlayback());
 #if !defined(__OHOS__)
   bool identity_ready = true;
 #ifdef _WIN32

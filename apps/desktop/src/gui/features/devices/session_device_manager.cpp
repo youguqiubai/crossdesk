@@ -801,6 +801,18 @@ void SessionDeviceManager::StopRemoteMic() {
   remote_mic_state_.store(0, std::memory_order_release);
 }
 
+void SessionDeviceManager::SetRemoteMicLocalPlayback(bool enabled) {
+  remote_mic_local_playback_.store(enabled, std::memory_order_relaxed);
+}
+
+bool SessionDeviceManager::ShouldPlayRemoteAudioLocally() const {
+  if (remote_mic_local_playback_.load(std::memory_order_relaxed)) return true;
+  // Muting the speakers only makes sense while the cable is actually
+  // consuming the audio; without one the voice would be lost entirely.
+  std::lock_guard<std::mutex> lock(remote_mic_mutex_);
+  return !(remote_mic_sink_ && remote_mic_sink_->Status().running);
+}
+
 VirtualAudioSinkStatus SessionDeviceManager::RemoteMicStatus() const {
   std::lock_guard<std::mutex> lock(remote_mic_mutex_);
   if (remote_mic_sink_) return remote_mic_sink_->Status();

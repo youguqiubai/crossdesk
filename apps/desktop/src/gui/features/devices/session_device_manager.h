@@ -103,6 +103,10 @@ public:
   // Stops feeding the cable. Called when the last peer stops needing audio.
   void StopRemoteMic();
   VirtualAudioSinkStatus RemoteMicStatus() const;
+  // Whether the controller's voice should also play on the host's speakers.
+  // Off means the virtual cable is the only consumer.
+  void SetRemoteMicLocalPlayback(bool enabled);
+  bool ShouldPlayRemoteAudioLocally() const;
 
   bool SupportsTextInput() const;
   bool SendTextCommand(const std::string& text);
@@ -151,6 +155,7 @@ private:
   mutable std::mutex remote_mic_thread_mutex_;
   mutable std::mutex remote_mic_mutex_;
   std::unique_ptr<VirtualAudioSink> remote_mic_sink_;
+  std::atomic<bool> remote_mic_local_playback_{true};
   ScreenCapturerFactory *screen_capturer_factory_ = nullptr;
   ScreenCapturer *screen_capturer_ = nullptr;
   ScreenSharingPower screen_sharing_power_;

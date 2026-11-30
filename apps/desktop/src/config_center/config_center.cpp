@@ -222,6 +222,8 @@ int ConfigCenter::Load() {
       ini_->GetBoolValue(section_, "save_remote_previews", true));
   pause_video_when_minimized_.store(
       ini_->GetBoolValue(section_, "pause_video_when_minimized", true));
+  remote_mic_local_playback_.store(
+      ini_->GetBoolValue(section_, "remote_mic_local_playback", true));
   auto read_sensitivity = [&](const char* key) {
     const long percent = ini_->GetLongValue(section_, key, 100);
     return IsValidInputSensitivity(percent) ? static_cast<int>(percent) : 100;
@@ -351,6 +353,8 @@ int ConfigCenter::Save() {
                     save_remote_previews_.load());
   ini_->SetBoolValue(section_, "pause_video_when_minimized",
                     pause_video_when_minimized_.load());
+  ini_->SetBoolValue(section_, "remote_mic_local_playback",
+                    remote_mic_local_playback_.load());
   ini_->SetLongValue(section_, "mouse_sensitivity_percent", GetMouseSensitivityPercent());
   ini_->SetBoolValue(section_, "portable_service_prompt_suppressed",
                     portable_service_prompt_suppressed_);
@@ -682,6 +686,18 @@ int ConfigCenter::SetSaveRemotePreviews(bool enabled) {
 
 bool ConfigCenter::IsSaveRemotePreviews() const {
   return save_remote_previews_.load();
+}
+
+int ConfigCenter::SetRemoteMicLocalPlayback(bool enabled) {
+  if (StoreValues({{"remote_mic_local_playback", enabled ? "true" : "false"}}) != 0) {
+    return -1;
+  }
+  remote_mic_local_playback_.store(enabled);
+  return 0;
+}
+
+bool ConfigCenter::IsRemoteMicLocalPlayback() const {
+  return remote_mic_local_playback_.load();
 }
 
 int ConfigCenter::SetPauseVideoWhenMinimized(bool enabled) {

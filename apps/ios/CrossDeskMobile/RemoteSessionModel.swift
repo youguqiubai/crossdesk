@@ -277,7 +277,28 @@ private final class RemoteAudioPlayer {
     // The microphone and playback share one AVAudioSession. Which category the
     // session takes is decided here, because only one of them can own it.
     private var microphoneActive = false
-    private var queuedBuffers = 0
+
+    // Jitter buffer. Packets arrive at 100 Hz over the network, and handing each
+    // one straight to the player turns every scheduling hiccup into an audible
+    // gap. They queue here instead and are released at a steady depth.
+    private var pending: [Data] = []       // decoded, not yet scheduled
+    private var scheduled = 0              // scheduled, not yet rendered
+    private var targetDepth = RemoteAudioPlayer.initialDepth
+    private var primed = false
+    private var lastAdaptation = Date.distantPast
+    private var lastTrim = Date.distantPast
+    // Bumped whenever playback is torn down so completions from the old
+    // timeline are ignored instead of corrupting the depth counter.
+    private var generation = 0
+
+    // 30 ms absorbs ordinary jitter. The range lets a bad path grow the cushion
+    // and settle back once the path recovers.
+    private static let initialDepth = 3
+    private static let maxDepth = 8
+    // Half a second of backlog means the clock is running away; keep a short
+    // burst and drop the rest instead of accumulating latency forever.
+    private static let maxPending = 50
+    private static let silencePacket = Data(count: 480 * MemoryLayout<Int16>.size)
 
     init() {
         engine.attach(player)
@@ -290,9 +311,7 @@ private final class RemoteAudioPlayer {
             if value {
                 self.startIfNeeded()
             } else if !self.microphoneActive {
-                self.player.stop()
-                self.engine.stop()
-                self.queuedBuffers = 0
+                self.resetPlayback()
             }
         }
     }
@@ -308,9 +327,7 @@ private final class RemoteAudioPlayer {
         queue.sync {
             guard self.microphoneActive != value else { return }
             self.microphoneActive = value
-            self.player.stop()
-            self.engine.stop()
-            self.queuedBuffers = 0
+            self.resetPlayback()
             self.startIfNeeded()
         }
     }
@@ -318,43 +335,125 @@ private final class RemoteAudioPlayer {
     func endSession() {
         queue.async {
             self.enabled = false
-            self.player.stop()
-            self.engine.stop()
-            self.queuedBuffers = 0
+            self.resetPlayback()
             try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
         }
     }
 
     func enqueue(_ data: Data) {
-        guard !data.isEmpty, data.count.isMultiple(of: MemoryLayout<Int16>.size),
-              let frameCount = AVAudioFrameCount(exactly: data.count / MemoryLayout<Int16>.size) else { return }
+        guard !data.isEmpty, data.count.isMultiple(of: MemoryLayout<Int16>.size) else { return }
         queue.async {
-            guard self.enabled, self.queuedBuffers < 80 else { return }
-            self.startIfNeeded()
-            guard self.engine.isRunning,
-                  let buffer = AVAudioPCMBuffer(pcmFormat: self.format,
-                                                frameCapacity: frameCount),
-                  let samples = buffer.floatChannelData?[0] else { return }
-            buffer.frameLength = buffer.frameCapacity
-            data.withUnsafeBytes { bytes in
-                // MiniRTC delivers native-endian signed 16-bit PCM. Data's
-                // storage may be unaligned, including for short inline values.
-                for index in 0..<Int(frameCount) {
-                    let sample = bytes.loadUnaligned(
-                        fromByteOffset: index * MemoryLayout<Int16>.size, as: Int16.self)
-                    samples[index] = Float(sample) / 32_768.0
-                }
+            guard self.enabled else { return }
+            self.pending.append(data)
+            self.balanceBacklog()
+            if !self.primed {
+                // Wait for a full cushion before making sound: starting on the
+                // first packet guarantees an immediate underrun.
+                guard self.pending.count >= self.targetDepth else { return }
+                self.primed = true
+                self.startIfNeeded()
             }
-            self.queuedBuffers += 1
-            self.player.scheduleBuffer(buffer) {
-                self.queue.async {
-                    self.queuedBuffers = max(0, self.queuedBuffers - 1)
+            self.pump()
+            self.relaxDepthIfStable()
+        }
+    }
+
+    /// Hands packets to the player only while the in-flight depth is below the
+    /// target, which is what turns arrival timing into playout timing.
+    private func pump() {
+        while scheduled < targetDepth, !pending.isEmpty {
+            let packet = pending.removeFirst()
+            guard let buffer = Self.makeBuffer(packet, format: format) else { continue }
+            scheduled += 1
+            let scheduledGeneration = generation
+            player.scheduleBuffer(buffer) { [weak self] in
+                self?.queue.async {
+                    guard let self, self.generation == scheduledGeneration else { return }
+                    self.scheduled = max(0, self.scheduled - 1)
+                    if self.scheduled == 0 { self.onDrained() }
                 }
-            }
-            if !self.player.isPlaying {
-                self.player.play()
             }
         }
+        if primed, !player.isPlaying {
+            player.play()
+        }
+    }
+
+    /// The player ran dry. Drop the priming flag so the next packets rebuild a
+    /// cushion instead of trickling in one at a time, and widen the target a
+    /// little: underruns cluster on a struggling path.
+    private func onDrained() {
+        guard enabled else { return }
+        primed = false
+        let now = Date()
+        if now.timeIntervalSince(lastAdaptation) > 1.0, targetDepth < Self.maxDepth {
+            targetDepth += 1
+            lastAdaptation = now
+        }
+    }
+
+    /// Survived a while without underrunning: give the latency back one packet
+    /// at a time so a transient bad patch does not raise it permanently.
+    private func relaxDepthIfStable() {
+        guard targetDepth > Self.initialDepth else { return }
+        let now = Date()
+        if now.timeIntervalSince(lastAdaptation) > 20 {
+            targetDepth -= 1
+            lastAdaptation = now
+        }
+    }
+
+    /// Keeps the cushion between the watermarks. Surplus is clock drift or a
+    /// burst and is released by dropping the oldest audio; starvation is
+    /// covered with one silent frame so the timeline never runs dry.
+    private func balanceBacklog() {
+        let highWater = targetDepth + 3
+        if pending.count > highWater {
+            let now = Date()
+            // Corrections in quick succession would be heard as stutter, so at
+            // most one trim per half second even if the surplus persists.
+            if now.timeIntervalSince(lastTrim) > 0.5 {
+                lastTrim = now
+                pending.removeFirst(pending.count - (targetDepth + 1))
+            }
+        } else if pending.count > Self.maxPending {
+            pending.removeFirst(pending.count - Self.maxPending)
+        }
+        // About to starve while the stream is live: a single silent frame costs
+        // 10 ms of nothing and avoids an audible gap plus a re-prime.
+        if primed, pending.isEmpty, scheduled <= 1 {
+            pending.append(Self.silencePacket)
+        }
+    }
+
+    private func resetPlayback() {
+        generation &+= 1
+        pending.removeAll(keepingCapacity: true)
+        scheduled = 0
+        primed = false
+        targetDepth = Self.initialDepth
+        player.stop()
+        engine.stop()
+    }
+
+    private static func makeBuffer(_ data: Data,
+                                   format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        let frameCount = AVAudioFrameCount(data.count / MemoryLayout<Int16>.size)
+        guard frameCount > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format,
+                                            frameCapacity: frameCount),
+              let samples = buffer.floatChannelData?[0] else { return nil }
+        buffer.frameLength = buffer.frameCapacity
+        data.withUnsafeBytes { bytes in
+            // MiniRTC delivers native-endian signed 16-bit PCM. Data's storage
+            // may be unaligned, including for short inline values.
+            for index in 0..<Int(frameCount) {
+                let sample = bytes.loadUnaligned(
+                    fromByteOffset: index * MemoryLayout<Int16>.size, as: Int16.self)
+                samples[index] = Float(sample) / 32_768.0
+            }
+        }
+        return buffer
     }
 
     private func startIfNeeded() {

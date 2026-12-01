@@ -664,11 +664,6 @@ struct SignalServerConfiguration: Equatable {
 }
 
 final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDelegate {
-    override init() {
-        super.init()
-        observeAudioSession()
-    }
-
     private let privacyPreferences = PrivacyPreferences()
     @Published private(set) var hasNetworkConsent = PrivacyPreferences().hasNetworkConsent
     @Published private var privacyNotice = PrivacyNoticeState(
@@ -802,6 +797,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     override init() {
         super.init()
         bridge.delegate = self
+        observeAudioSession()
         pictureInPicture.requestFrame = { [weak self] in
             guard let self, self.isConnected else { return }
             self.bridge.requestKeyFrame()

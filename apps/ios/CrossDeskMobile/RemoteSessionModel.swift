@@ -290,6 +290,12 @@ private final class RemoteAudioPlayer {
     // Bumped whenever playback is torn down so completions from the old
     // timeline are ignored instead of corrupting the depth counter.
     private var generation = 0
+    // Playout health, reported every few seconds so a silent session can be
+    // diagnosed without listening to it.
+    private var underrunTotal = 0
+    private var droppedTotal = 0
+    private var silenceTotal = 0
+    private var lastTelemetry = Date()
 
     // 30 ms absorbs ordinary jitter. The range lets a bad path grow the cushion
     // and settle back once the path recovers.
@@ -355,7 +361,19 @@ private final class RemoteAudioPlayer {
             }
             self.pump()
             self.relaxDepthIfStable()
+            self.reportTelemetryIfDue()
         }
+    }
+
+    /// One line every five seconds: depth against target, plus how often the
+    /// buffer had to correct itself. A steady depth with flat counters means
+    /// playout is behaving, regardless of what the audio sounds like.
+    private func reportTelemetryIfDue() {
+        let now = Date()
+        guard now.timeIntervalSince(lastTelemetry) >= 5 else { return }
+        lastTelemetry = now
+        NSLog("[CrossDesk] playback depth=%d/%d underruns=%d dropped=%d silence=%d",
+              pending.count, targetDepth, underrunTotal, droppedTotal, silenceTotal)
     }
 
     /// Hands packets to the player only while the in-flight depth is below the
@@ -384,6 +402,7 @@ private final class RemoteAudioPlayer {
     /// little: underruns cluster on a struggling path.
     private func onDrained() {
         guard enabled else { return }
+        underrunTotal += 1
         primed = false
         let now = Date()
         if now.timeIntervalSince(lastAdaptation) > 1.0, targetDepth < Self.maxDepth {
@@ -414,7 +433,9 @@ private final class RemoteAudioPlayer {
             // most one trim per half second even if the surplus persists.
             if now.timeIntervalSince(lastTrim) > 0.5 {
                 lastTrim = now
-                pending.removeFirst(pending.count - (targetDepth + 1))
+                let dropCount = pending.count - (targetDepth + 1)
+                pending.removeFirst(dropCount)
+                droppedTotal += dropCount
             }
         } else if pending.count > Self.maxPending {
             pending.removeFirst(pending.count - Self.maxPending)
@@ -423,6 +444,7 @@ private final class RemoteAudioPlayer {
         // 10 ms of nothing and avoids an audible gap plus a re-prime.
         if primed, pending.isEmpty, scheduled <= 1 {
             pending.append(Self.silencePacket)
+            silenceTotal += 1
         }
     }
 
@@ -458,6 +480,13 @@ private final class RemoteAudioPlayer {
     }
 
     private func resetPlayback() {
+        if underrunTotal > 0 || droppedTotal > 0 || silenceTotal > 0 {
+            NSLog("[CrossDesk] playback summary underruns=%d dropped=%d silence=%d",
+                  underrunTotal, droppedTotal, silenceTotal)
+        }
+        underrunTotal = 0
+        droppedTotal = 0
+        silenceTotal = 0
         generation &+= 1
         pending.removeAll(keepingCapacity: true)
         scheduled = 0

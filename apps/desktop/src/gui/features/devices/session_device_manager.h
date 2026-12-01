@@ -110,6 +110,10 @@ public:
   // Off means the virtual cable is the only consumer.
   void SetRemoteMicLocalPlayback(bool enabled);
   bool ShouldPlayRemoteAudioLocally() const;
+  // True while the host is writing the controller's voice into a cable that is
+  // also the default playback device: the loopback capture then contains the
+  // controller's own voice, so forwarding it back would echo.
+  bool CableLoopsBackToController() const;
 
   bool SupportsTextInput() const;
   bool SendTextCommand(const std::string& text);
@@ -157,9 +161,15 @@ private:
   // and the sink would deadlock against the thread's own final lock.
   mutable std::mutex remote_mic_thread_mutex_;
   mutable std::mutex remote_mic_mutex_;
+  mutable std::atomic<bool> loop_guard_logged_{false};
   std::unique_ptr<VirtualAudioSink> remote_mic_sink_;
   std::atomic<bool> remote_mic_local_playback_{true};
   std::atomic<bool> remote_mic_started_{false};
+  // Host audio arrives in whatever block size the sound device reports, which
+  // is 10 ms on most machines and 20 ms on others. The Opus encoder accepts one
+  // frame size only, so blocks are re-cut here.
+  std::mutex capture_audio_mutex_;
+  std::vector<unsigned char> capture_audio_pending_;
   ScreenCapturerFactory *screen_capturer_factory_ = nullptr;
   ScreenCapturer *screen_capturer_ = nullptr;
   ScreenSharingPower screen_sharing_power_;

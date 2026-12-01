@@ -9,9 +9,11 @@
 #include <remote_action.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <utility>
 
 #include "device_controller_factory.h"
@@ -50,17 +52,61 @@ SessionDeviceManager::SessionDeviceManager(GuiRuntime &owner)
                 SpeakerCapturerFactory().Create());
           },
           [this](unsigned char *data, size_t size, const char *) {
-            MiniRtcAudioFrame frame{};
-            frame.data = reinterpret_cast<const char *>(data);
-            frame.size = size;
-            for (const auto& id : owner_.ConnectedControllers())
-              owner_.WithController(
-                  id, [&](MiniRtcPeerPtr* peer, const std::string& wire) {
-                    frame.captured_timestamp = MiniRtcGetSystemTimeMicros(peer);
-                    return PeerSendAudioFrameToPeer(peer, &frame,
-                                                owner_.audio_label_.c_str(),
-                                                wire.data(), wire.size());
-                  });
+            if (data == nullptr || size == 0) return;
+            if (CableLoopsBackToController()) {
+              // The captured mix contains the voice we just wrote, so sending it
+              // would hand the controller its own audio back.
+              if (!loop_guard_logged_.exchange(true, std::memory_order_relaxed)) {
+                LOG_WARN(
+                    "System audio sharing paused: the virtual cable is the "
+                    "default playback device, so captured audio would echo the "
+                    "controller's own voice back; set the default output to the "
+                    "real device");
+              }
+              return;
+            }
+            // The encoder accepts exactly 480 samples (10 ms) and rejects any
+            // other length, so re-cut whatever the device delivered. Blocks of
+            // 20 ms or a non-48 kHz route would otherwise be dropped one by one
+            // and the controller would simply hear nothing.
+            constexpr size_t kPacketBytes = 480 * sizeof(int16_t);
+            constexpr size_t kMaxPacketsPerBlock = 8;
+            std::array<std::array<unsigned char, kPacketBytes>,
+                       kMaxPacketsPerBlock>
+                packets{};
+            size_t packet_count = 0;
+            {
+              std::lock_guard<std::mutex> lock(capture_audio_mutex_);
+              capture_audio_pending_.insert(capture_audio_pending_.end(), data,
+                                            data + size);
+              while (capture_audio_pending_.size() >= kPacketBytes &&
+                     packet_count < packets.size()) {
+                std::memcpy(packets[packet_count].data(),
+                            capture_audio_pending_.data(), kPacketBytes);
+                ++packet_count;
+                capture_audio_pending_.erase(
+                    capture_audio_pending_.begin(),
+                    capture_audio_pending_.begin() + kPacketBytes);
+              }
+              // A stalled consumer must not make this grow without bound.
+              if (capture_audio_pending_.size() > kPacketBytes * 32) {
+                capture_audio_pending_.clear();
+              }
+            }
+            for (size_t index = 0; index < packet_count; ++index) {
+              MiniRtcAudioFrame frame{};
+              frame.data =
+                  reinterpret_cast<const char *>(packets[index].data());
+              frame.size = kPacketBytes;
+              for (const auto& id : owner_.ConnectedControllers())
+                owner_.WithController(
+                    id, [&](MiniRtcPeerPtr* peer, const std::string& wire) {
+                      frame.captured_timestamp = MiniRtcGetSystemTimeMicros(peer);
+                      return PeerSendAudioFrameToPeer(peer, &frame,
+                                                  owner_.audio_label_.c_str(),
+                                                  wire.data(), wire.size());
+                    });
+            }
           }) {}
 
 SessionDeviceManager::~SessionDeviceManager() {
@@ -820,11 +866,27 @@ void SessionDeviceManager::SetRemoteMicLocalPlayback(bool enabled) {
 }
 
 bool SessionDeviceManager::ShouldPlayRemoteAudioLocally() const {
-  if (remote_mic_local_playback_.load(std::memory_order_relaxed)) return true;
-  // Muting the speakers only makes sense while the cable is actually
-  // consuming the audio; without one the voice would be lost entirely.
   std::lock_guard<std::mutex> lock(remote_mic_mutex_);
-  return !(remote_mic_sink_ && remote_mic_sink_->Status().running);
+  VirtualAudioSinkStatus status;
+  if (remote_mic_sink_) status = remote_mic_sink_->Status();
+  // Playing into a cable that is also the default output adds a second copy of
+  // the same voice to the very device the loopback is capturing.
+  if (status.running && status.cable_is_default_output) return false;
+  if (remote_mic_local_playback_.load(std::memory_order_relaxed)) return true;
+  // Muting only makes sense while something else consumes the audio; with no
+  // cable the voice would otherwise be lost entirely.
+  return !status.running;
+}
+
+bool SessionDeviceManager::CableLoopsBackToController() const {
+  std::lock_guard<std::mutex> lock(remote_mic_mutex_);
+  if (!remote_mic_sink_) return false;
+  const VirtualAudioSinkStatus status = remote_mic_sink_->Status();
+  if (!status.running || !status.cable_is_default_output) {
+    if (status.running) loop_guard_logged_.store(false, std::memory_order_relaxed);
+    return false;
+  }
+  return true;
 }
 
 VirtualAudioSinkStatus SessionDeviceManager::RemoteMicStatus() const {

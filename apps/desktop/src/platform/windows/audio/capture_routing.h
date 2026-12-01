@@ -22,6 +22,11 @@ class CaptureRouting {
   // needed: voice applications ask for the communications role specifically.
   static bool SetDefaultEndpoint(const std::wstring& id);
 
+  // Best guess at the machine's real microphone, used when the cable was
+  // already the default and there is no previous device to remember. Restoring
+  // the cable on disconnect would leave the machine without a working mic.
+  static std::wstring GuessPhysicalEndpoint();
+
   // True while at least one program holds an active capture session on `id`,
   // which is how "the user pressed the microphone button in some app" is
   // detected.

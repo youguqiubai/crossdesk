@@ -526,9 +526,13 @@ void SessionDeviceManager::StartCaptureRouting() {
   }
   const std::wstring previous = CaptureRouting::DefaultEndpoint();
   if (previous == cable_capture_endpoint_) {
-    // Already routed by an earlier run that did not shut down cleanly; keep the
-    // current value so a restart does not "restore" the cable.
-    LOG_INFO("Capture routing: default recording device is already the cable");
+    // Already routed, either by an earlier run that did not shut down cleanly or
+    // by the user. There is no previous device to remember, so keep a best guess
+    // of the real microphone: without one, disconnecting would leave the machine
+    // recording from a silent cable and looking broken.
+    saved_capture_endpoint_ = CaptureRouting::GuessPhysicalEndpoint();
+    LOG_INFO("Capture routing: cable already default, restore target {}",
+             saved_capture_endpoint_.empty() ? "unknown" : "guessed");
     capture_routed_ = true;
     return;
   }

@@ -158,6 +158,49 @@ std::wstring CaptureRouting::DefaultEndpoint() {
   return result;
 }
 
+std::wstring CaptureRouting::GuessPhysicalEndpoint() {
+  ComApartment com;
+  if (!com.usable()) return {};
+
+  ComPtr<IMMDeviceEnumerator> enumerator;
+  if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                              IID_PPV_ARGS(enumerator.GetAddressOf())))) {
+    return {};
+  }
+  ComPtr<IMMDeviceCollection> collection;
+  if (FAILED(enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE,
+                                            collection.GetAddressOf()))) {
+    return {};
+  }
+  UINT count = 0;
+  if (FAILED(collection->GetCount(&count))) return {};
+
+  std::wstring fallback;
+  for (UINT index = 0; index < count; ++index) {
+    ComPtr<IMMDevice> device;
+    if (FAILED(collection->Item(index, device.GetAddressOf()))) continue;
+    const std::wstring name = Lower(FriendlyName(device.Get()));
+    // Virtual cables are the one thing that must not be restored: pointing the
+    // default back at a cable is what makes a working mic look broken.
+    if (name.find(L"cable") != std::wstring::npos ||
+        name.find(L"voicemeeter") != std::wstring::npos ||
+        name.find(L"virtual") != std::wstring::npos) {
+      continue;
+    }
+    LPWSTR id = nullptr;
+    if (FAILED(device->GetId(&id)) || id == nullptr) continue;
+    std::wstring candidate = id;
+    CoTaskMemFree(id);
+    if (fallback.empty()) fallback = candidate;
+    if (name.find(L"麦克风") != std::wstring::npos ||
+        name.find(L"microphone") != std::wstring::npos ||
+        name.find(L"mic") != std::wstring::npos) {
+      return candidate;
+    }
+  }
+  return fallback;
+}
+
 bool CaptureRouting::SetDefaultEndpoint(const std::wstring& id) {
   if (id.empty()) return false;
   ComApartment com;

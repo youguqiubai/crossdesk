@@ -63,6 +63,9 @@ struct RemoteSessionView: View {
     @State private var shortcutManagerPlatform = "unknown"
     @State private var previousKeyboardMode: RemoteKeyboardMode = .computer
     @State private var keyboardInputVisible = false
+    // The orb can be tucked into the edge so the remote screen is unobstructed;
+    // any blank tap brings the panel state back through the orb itself.
+    @AppStorage("remoteOrbCollapsed") private var orbCollapsed = false
     @State private var keyboardMode: RemoteKeyboardMode = .system
     @State private var animateSystemKeyboardPresentation = true
     @State private var waitingForSystemKeyboard = false
@@ -501,6 +504,13 @@ struct RemoteSessionView: View {
                                     statusMenuVisible = false
                                 }
                             },
+                            collapseOrb: {
+                                mouseInput.releaseAll()
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    statusMenuVisible = false
+                                    orbCollapsed = true
+                                }
+                            },
                             disconnect: {
                                 mouseInput.releaseAll()
                                 statusMenuVisible = false
@@ -518,14 +528,24 @@ struct RemoteSessionView: View {
                 .allowsHitTesting(statusMenuVisible)
 
                 CrossDeskStatusOrb(isExpanded: statusMenuVisible)
-                    .frame(width: 54, height: 54)
+                    .frame(width: orbCollapsed ? 30 : 54,
+                           height: orbCollapsed ? 30 : 54)
                     .contentShape(Circle())
-                    .position(orbCenter)
+                    .position(orbCollapsed
+                              ? CGPoint(x: containerSize.width - 15, y: orbCenter.y)
+                              : orbCenter)
                     .onTapGesture {
                         mouseInput.releaseAll()
                         withAnimation(.spring(response: 0.24,
                                               dampingFraction: 0.84)) {
-                            statusMenuVisible.toggle()
+                            if orbCollapsed {
+                                // One tap brings it back and opens the panel: a
+                                // two-step return would feel broken.
+                                orbCollapsed = false
+                                statusMenuVisible = true
+                            } else {
+                                statusMenuVisible.toggle()
+                            }
                         }
                     }
                     .gesture(
@@ -1181,6 +1201,9 @@ private struct SessionQuickBar: View {
     let containerSize: CGSize
 
     @AppStorage("remoteQuickBarY") private var storedY: Double = 0
+    /// Folded into a narrow handle so the remote screen is not permanently
+    /// covered, while staying one tap away.
+    @AppStorage("remoteQuickBarCollapsed") private var collapsed = false
     @GestureState private var dragOffset: CGFloat = 0
 
     private var restingY: CGFloat {
@@ -1194,7 +1217,46 @@ private struct SessionQuickBar: View {
     }
 
     var body: some View {
+        Group {
+            if collapsed {
+                collapsedHandle
+            } else {
+                expandedBar
+            }
+        }
+        .position(x: containerSize.width - (collapsed ? 14 : 34), y: positionY)
+        .gesture(
+            DragGesture(minimumDistance: 6)
+                .updating($dragOffset) { value, state, _ in
+                    state = value.translation.height
+                }
+                .onEnded { value in
+                    let limit = max(120, containerSize.height - 96)
+                    storedY = Double(min(max(restingY + value.translation.height, 96), limit))
+                }
+        )
+    }
+
+    private var expandedBar: some View {
         VStack(spacing: 4) {
+            Button {
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                    collapsed = true
+                }
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 40, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(NSLocalizedString("收起工具条", comment: ""))
+
+            Rectangle()
+                .fill(Color(.separator).opacity(0.3))
+                .frame(width: 22, height: 0.5)
+
             item(icon: session.microphoneEnabled ? "mic.fill" : "mic.slash",
                  active: session.microphoneEnabled,
                  tint: session.microphoneEnabled ? Color.green : Color.secondary) {
@@ -1217,17 +1279,39 @@ private struct SessionQuickBar: View {
             RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .stroke(Color(.separator).opacity(0.28), lineWidth: 0.5)
         }
-        .position(x: containerSize.width - 34, y: positionY)
-        .gesture(
-            DragGesture(minimumDistance: 4)
-                .updating($dragOffset) { value, state, _ in
-                    state = value.translation.height
-                }
-                .onEnded { value in
-                    let limit = max(120, containerSize.height - 96)
-                    storedY = Double(min(max(restingY + value.translation.height, 96), limit))
-                }
-        )
+    }
+
+    /// Narrow strip on the edge. The microphone keeps a green dot while the bar
+    /// is folded: a hidden recording indicator would be a privacy problem.
+    private var collapsedHandle: some View {
+        VStack(spacing: 3) {
+            if session.microphoneEnabled {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 5, height: 5)
+            }
+            ForEach(0..<3, id: \.self) { _ in
+                Capsule()
+                    .fill(Color.secondary.opacity(0.75))
+                    .frame(width: 3, height: 9)
+            }
+        }
+        .padding(.vertical, 10)
+        .frame(width: 12)
+        .background(.ultraThinMaterial,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(Color(.separator).opacity(0.25), lineWidth: 0.5)
+        }
+        .frame(width: 24)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                collapsed = false
+            }
+        }
+        .accessibilityLabel(NSLocalizedString("展开工具条", comment: ""))
     }
 
     private func item(icon: String, active: Bool, tint: Color,
@@ -1257,6 +1341,7 @@ private struct FloatingSessionMenu: View {
     let showKeyboard: () -> Void
     let chooseFile: () -> Void
     let close: () -> Void
+    let collapseOrb: () -> Void
     let disconnect: () -> Void
 
     let columnCount: Int
@@ -1272,6 +1357,7 @@ private struct FloatingSessionMenu: View {
          showKeyboard: @escaping () -> Void,
          chooseFile: @escaping () -> Void,
          close: @escaping () -> Void,
+         collapseOrb: @escaping () -> Void,
          disconnect: @escaping () -> Void) {
         self.session = session
         self.columnCount = columnCount
@@ -1281,6 +1367,7 @@ private struct FloatingSessionMenu: View {
         self.showKeyboard = showKeyboard
         self.chooseFile = chooseFile
         self.close = close
+        self.collapseOrb = collapseOrb
         self.disconnect = disconnect
         // Render the first frame with real values instead of replacing empty
         // placeholders while the panel's insertion animation is running.
@@ -1356,6 +1443,13 @@ private struct FloatingSessionMenu: View {
                     .lineLimit(1)
             }
             Spacer()
+            Button(action: collapseOrb) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 28, height: 32)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(NSLocalizedString("收起悬浮球", comment: ""))
             Button(action: close) {
                 Image(systemName: "xmark.circle.fill")
                     .font(.title3)

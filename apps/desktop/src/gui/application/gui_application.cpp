@@ -2640,6 +2640,11 @@ void GuiApplication::Tick() {
     return;
   }
   PollDiagnosticExport();
+#ifdef _WIN32
+  // Watches the virtual cable for recording programs so the controller only
+  // captures while something actually needs its microphone.
+  devices_.PollCaptureUsage();
+#endif
   // The settings dialog reports the virtual cable state. Querying it takes a
   // lock, so refresh at 2 Hz instead of every frame.
   {

@@ -1968,6 +1968,16 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
       });
       return;
     }
+    if (action.type == ControlType::mic_request) {
+      const BOOL on = action.a;
+      DispatchMain(^{
+        if (![self isControllerGenerationActive:generation]) return;
+        id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
+        if ([delegate respondsToSelector:@selector(rtcBridge:didRequestMicrophone:)])
+          [delegate rtcBridge:self didRequestMicrophone:on];
+      });
+      return;
+    }
     if (action.type == ControlType::privacy_status) {
       const auto message = action.to_json();
       NSData *status = [NSData dataWithBytes:message.data() length:message.size()];

@@ -146,6 +146,9 @@ typedef struct {
     NS_SWIFT_NAME(rtcBridge(_:didUpdateNetworkStats:localDecoder:localEndpoint:remoteEndpoint:));
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didUpdateRemoteVideoEncoder:(NSString *)encoder;
+/// The host decided the microphone should be on: some program is recording and
+/// the phone is the source. Only the host can know this, so it drives capture.
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge didRequestMicrophone:(BOOL)on;
 @end
 
 /// Objective-C++ boundary around the native MiniRTC C API.

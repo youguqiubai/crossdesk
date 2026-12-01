@@ -19,6 +19,10 @@
 #include "device_controller_factory.h"
 #include "screen_capturer_factory.h"
 #include "platform.h"
+#ifdef _WIN32
+#include "platform/windows/audio/capture_routing.h"
+#endif
+#include "runtime/peer_transport.h"
 #include "rd_log.h"
 #include "runtime/gui_runtime.h"
 #include "speaker_capturer_factory.h"
@@ -498,13 +502,108 @@ std::string SessionDeviceManager::SendServiceMouseCommand(int x, int y,
 }
 #endif
 
+
+#ifdef _WIN32
+namespace {
+constexpr auto kCapturePollInterval = std::chrono::milliseconds(300);
+// A recording app that briefly closes its stream must not flap the controller's
+// microphone, so idle has to persist for a few polls before it is reported.
+constexpr int kCaptureIdlePollsToStop = 5;
+}  // namespace
+
+void SessionDeviceManager::StartCaptureRouting() {
+  if (capture_routed_) return;
+  // Only meaningful when the cable exists; without it there is nowhere to route.
+  {
+    std::lock_guard<std::mutex> lock(remote_mic_mutex_);
+    if (!remote_mic_sink_ || !remote_mic_sink_->Status().available) return;
+  }
+  cable_capture_endpoint_ =
+      CaptureRouting::FindCaptureEndpoint("cable output");
+  if (cable_capture_endpoint_.empty()) {
+    LOG_INFO("Capture routing: no virtual cable recording endpoint");
+    return;
+  }
+  const std::wstring previous = CaptureRouting::DefaultEndpoint();
+  if (previous == cable_capture_endpoint_) {
+    // Already routed by an earlier run that did not shut down cleanly; keep the
+    // current value so a restart does not "restore" the cable.
+    LOG_INFO("Capture routing: default recording device is already the cable");
+    capture_routed_ = true;
+    return;
+  }
+  if (!CaptureRouting::SetDefaultEndpoint(cable_capture_endpoint_)) {
+    LOG_WARN("Capture routing: could not switch the default recording device");
+    return;
+  }
+  saved_capture_endpoint_ = previous;
+  capture_routed_ = true;
+  mic_requested_ = false;
+  capture_idle_ticks_ = 0;
+  LOG_INFO("Capture routing: default recording device -> virtual cable");
+}
+
+void SessionDeviceManager::StopCaptureRouting() {
+  if (!capture_routed_) return;
+  capture_routed_ = false;
+  // Tell the controller to stop before the device goes away.
+  if (mic_requested_) {
+    mic_requested_ = false;
+  }
+  if (!saved_capture_endpoint_.empty()) {
+    if (CaptureRouting::SetDefaultEndpoint(saved_capture_endpoint_)) {
+      LOG_INFO("Capture routing: default recording device restored");
+    } else {
+      LOG_WARN("Capture routing: failed to restore the default recording device");
+    }
+  }
+  saved_capture_endpoint_.clear();
+}
+
+void SessionDeviceManager::PollCaptureUsage() {
+  if (!capture_routed_) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last_capture_poll_ < kCapturePollInterval) return;
+  last_capture_poll_ = now;
+
+  const bool in_use = CaptureRouting::AnyActiveSession(cable_capture_endpoint_);
+  if (in_use) {
+    capture_idle_ticks_ = 0;
+    if (mic_requested_) return;
+    mic_requested_ = true;
+  } else {
+    if (!mic_requested_) return;
+    if (++capture_idle_ticks_ < kCaptureIdlePollsToStop) return;
+    mic_requested_ = false;
+  }
+
+  // Ask the controller to start or stop capturing. Only the phone can start its
+  // own capture; the host merely decides when that is worth doing.
+  RemoteAction action{};
+  action.type = ControlType::mic_request;
+  action.a = mic_requested_;
+  const std::string payload = action.to_json();
+  for (const auto& id : owner_.ConnectedControllers()) {
+    owner_.SendControllerData(id, payload.data(), payload.size(), kControlStream);
+  }
+  LOG_INFO("Capture routing: microphone {}",
+           mic_requested_ ? "requested" : "released");
+}
+#endif
+
 void SessionDeviceManager::StartSpeakerCapturer() {
   if (owner_.unattended_host_) return;
+#ifdef _WIN32
+  StartCaptureRouting();
+#endif
   speaker_capture_.SetEnabled(true);
 }
 
 void SessionDeviceManager::StopSpeakerCapturer() {
   speaker_capture_.SetEnabled(false);
+#ifdef _WIN32
+  StopCaptureRouting();
+#endif
 }
 
 bool SessionDeviceManager::SyncDisplayInfo() {

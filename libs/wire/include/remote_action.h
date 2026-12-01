@@ -37,6 +37,9 @@ enum ControlType {
   display_resolution = 15,
   display_resolution_status = 16,
   touch = 17,
+  // Host asks the controller to start or stop capturing. Applications own the
+  // recording device, so only the host can tell when it is actually in use.
+  mic_request = 18,
 };
 
 enum MouseFlag {

@@ -780,6 +780,10 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     // Logs once per activation instead of per frame: the capture callback runs
     // at the buffer rate and would flood the device log.
     private var microphoneLoggedFirstFrame = false
+    // The host opens the microphone when a program on it starts recording, so
+    // the button becomes a mute key rather than the primary control.
+    private var hostMicRequest = false
+    private var userMutedMic = false
     private var activeRemoteID = ""
     private var resolutionPreferenceKey = ""
     private var remoteAppVersion = ""
@@ -1697,9 +1701,13 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     /// of retrying behind their back.
     func toggleMicrophone() {
         if microphoneEnabled {
+            // Muting while the host still wants the microphone must stick: the
+            // next request from the host would otherwise turn it back on.
+            userMutedMic = hostMicRequest
             stopMicrophone()
             return
         }
+        userMutedMic = false
         guard isConnected else {
             microphoneStatus = NSLocalizedString("连接后才能使用麦克风", comment: "")
             return
@@ -1715,6 +1723,27 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
                 }
                 self.startMicrophone()
             }
+        }
+    }
+
+    /// Host-driven capture: a program on the host started or stopped recording.
+    /// The phone only captures while something actually needs it.
+    func rtcBridge(_ bridge: CrossDeskRTCBridge, didRequestMicrophone on: Bool) {
+        hostMicRequest = on
+        if on {
+            guard !userMutedMic, !microphoneEnabled, isConnected else { return }
+            RemoteMicrophone.requestPermission { [weak self] granted in
+                DispatchQueue.main.async {
+                    guard let self, granted else { return }
+                    NSLog("[CrossDesk] microphone requested by the host")
+                    self.startMicrophone()
+                }
+            }
+        } else {
+            userMutedMic = false
+            guard microphoneEnabled else { return }
+            NSLog("[CrossDesk] microphone released by the host")
+            stopMicrophone()
         }
     }
 

@@ -461,6 +461,20 @@ struct RemoteSessionView: View {
                                     moved: { self.virtualMouseCenter = $0 })
                 }
 
+                SessionQuickBar(
+                    session: session,
+                    keyboardVisible: $keyboardInputVisible,
+                    onDisconnect: {
+                        mouseInput.releaseAll()
+                        statusMenuVisible = false
+                        keyboardInputVisible = false
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            disconnectConfirmationVisible = true
+                        }
+                    },
+                    containerSize: containerSize
+                )
+
                 FloatingMenuLayout(orbCenter: orbCenter, panelWidth: panelWidth) {
                     if statusMenuVisible {
                         FloatingSessionMenu(
@@ -1157,6 +1171,79 @@ private struct FloatingMenuLayout: Layout {
     }
 }
 
+
+/// Microphone, keyboard and disconnect, always one tap away. They used to live
+/// inside the panel, which cost two taps and covered the remote screen each time.
+private struct SessionQuickBar: View {
+    @ObservedObject var session: RemoteSessionModel
+    @Binding var keyboardVisible: Bool
+    let onDisconnect: () -> Void
+    let containerSize: CGSize
+
+    @AppStorage("remoteQuickBarY") private var storedY: Double = 0
+    @GestureState private var dragOffset: CGFloat = 0
+
+    private var restingY: CGFloat {
+        storedY > 0 ? CGFloat(storedY) : containerSize.height * 0.55
+    }
+
+    private var positionY: CGFloat {
+        let limit = keyboardVisible ? max(120, containerSize.height * 0.42)
+                                    : max(120, containerSize.height - 96)
+        return min(max(restingY + dragOffset, 96), limit)
+    }
+
+    var body: some View {
+        VStack(spacing: 4) {
+            item(icon: session.microphoneEnabled ? "mic.fill" : "mic.slash",
+                 active: session.microphoneEnabled,
+                 tint: session.microphoneEnabled ? Color.green : Color.secondary) {
+                session.toggleMicrophone()
+            }
+            item(icon: keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard",
+                 active: keyboardVisible,
+                 tint: keyboardVisible ? Color.accentColor : Color.secondary) {
+                keyboardVisible.toggle()
+            }
+            item(icon: "rectangle.portrait.and.arrow.right",
+                 active: false,
+                 tint: Color.red,
+                 action: onDisconnect)
+        }
+        .padding(5)
+        .background(.ultraThinMaterial,
+                    in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .stroke(Color(.separator).opacity(0.28), lineWidth: 0.5)
+        }
+        .position(x: containerSize.width - 34, y: positionY)
+        .gesture(
+            DragGesture(minimumDistance: 4)
+                .updating($dragOffset) { value, state, _ in
+                    state = value.translation.height
+                }
+                .onEnded { value in
+                    let limit = max(120, containerSize.height - 96)
+                    storedY = Double(min(max(restingY + value.translation.height, 96), limit))
+                }
+        )
+    }
+
+    private func item(icon: String, active: Bool, tint: Color,
+                      action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(tint)
+                .frame(width: 40, height: 40)
+                .background(active ? tint.opacity(0.16) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 private struct FloatingSessionMenu: View {
     @ObservedObject var session: RemoteSessionModel
     let virtualMouseVisible: Bool
@@ -1317,18 +1404,6 @@ private struct FloatingSessionMenu: View {
                             session.inputMode = session.inputMode.next
                         }
                     )
-                    FloatingControlButton(
-                        title: session.microphoneEnabled
-                            ? NSLocalizedString("关闭麦克风", comment: "")
-                            : NSLocalizedString("麦克风", comment: ""),
-                        symbol: session.microphoneEnabled ? "mic.fill" : "mic.slash",
-                        selected: session.microphoneEnabled,
-                        action: {
-                            releaseMouse()
-                            session.toggleMicrophone()
-                        }
-                    )
-
                     Menu {
                         ForEach(Array(session.displays.enumerated()), id: \.offset) { index, name in
                             Button {

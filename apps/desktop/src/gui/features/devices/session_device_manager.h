@@ -114,6 +114,16 @@ public:
   // also the default playback device: the loopback capture then contains the
   // controller's own voice, so forwarding it back would echo.
   bool CableLoopsBackToController() const;
+#ifdef _WIN32
+  // Points the default recording device at the virtual cable while a session is
+  // up, and restores it when the session ends. Applications read the default
+  // when they start recording, so this has to happen before they do.
+  void StartCaptureRouting();
+  void StopCaptureRouting();
+  // Called from the UI tick: watches the cable for capture sessions to decide
+  // whether the controller's microphone should be running at all.
+  void PollCaptureUsage();
+#endif
 
   bool SupportsTextInput() const;
   bool SendTextCommand(const std::string& text);
@@ -162,6 +172,14 @@ private:
   mutable std::mutex remote_mic_thread_mutex_;
   mutable std::mutex remote_mic_mutex_;
   mutable std::atomic<bool> loop_guard_logged_{false};
+#ifdef _WIN32
+  std::wstring saved_capture_endpoint_;
+  std::wstring cable_capture_endpoint_;
+  bool capture_routed_ = false;
+  bool mic_requested_ = false;
+  int capture_idle_ticks_ = 0;
+  std::chrono::steady_clock::time_point last_capture_poll_{};
+#endif
   std::unique_ptr<VirtualAudioSink> remote_mic_sink_;
   std::atomic<bool> remote_mic_local_playback_{true};
   std::atomic<bool> remote_mic_started_{false};

@@ -524,6 +524,9 @@ private final class RemoteAudioPlayer {
     private var micPending = Data()
     private var micSink: ((Data) -> Void)?
     private var micConverter: AVAudioConverter?
+    /// Numbers behind the last failed capture start, shown to the user because a
+    /// generic alert gives no way to tell a route problem from a permission one.
+    private(set) var lastMicrophoneFailure = ""
 
     /// Starts capture on the same engine that plays. Returns false when the
     /// input node reports no usable format, which happens when the category
@@ -661,6 +664,14 @@ private final class RemoteAudioPlayer {
         guard enabled || microphoneActive, !engine.isRunning else { return }
         do {
             let session = AVAudioSession.sharedInstance()
+            let wanted: AVAudioSession.Category =
+                microphoneActive ? .playAndRecord : .playback
+            if session.category != wanted {
+                // The I/O unit keeps the old category's layout while the session
+                // stays active, which leaves the input node with no channels.
+                // Deactivating first is the documented way to make it apply.
+                try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+            }
             if microphoneActive {
                 // .default keeps the media output path: .voiceChat engaged the
                 // voice-processing unit, which silenced this engine's output
@@ -1791,8 +1802,10 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
         guard audioPlayer.startMicrophone(sink) else {
             NSLog("[CrossDesk] microphone start failed")
             audioPlayer.stopMicrophone()
-            microphoneStatus = NSLocalizedString(
-                "麦克风启动失败，请检查系统音频设置", comment: "")
+            let detail = audioPlayer.lastMicrophoneFailure
+            microphoneStatus = detail.isEmpty
+                ? NSLocalizedString("麦克风启动失败，请检查系统音频设置", comment: "")
+                : "麦克风启动失败（\(detail)）"
             return
         }
         microphoneEnabled = true

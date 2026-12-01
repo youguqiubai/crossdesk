@@ -379,6 +379,12 @@ private final class RemoteAudioPlayer {
     /// Hands packets to the player only while the in-flight depth is below the
     /// target, which is what turns arrival timing into playout timing.
     private func pump() {
+        // A category switch or route change can stop the engine, and a failed
+        // activation would otherwise leave every buffer scheduled into silence
+        // because priming happens only once.
+        if primed, !engine.isRunning {
+            startIfNeeded()
+        }
         while scheduled < targetDepth, !pending.isEmpty {
             let packet = pending.removeFirst()
             guard let buffer = Self.makeBuffer(packet, format: format) else { continue }
@@ -535,7 +541,11 @@ private final class RemoteAudioPlayer {
             try engine.start()
             player.play()
         } catch {
-            // The next PCM packet retries activation after route changes.
+            // A category change can leave the engine holding the old graph;
+            // reset so the retry in pump() starts from a clean state.
+            engine.reset()
+            NSLog("[CrossDesk] audio engine start failed: %@",
+                  error.localizedDescription)
         }
     }
 }

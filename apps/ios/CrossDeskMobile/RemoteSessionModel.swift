@@ -538,13 +538,28 @@ private final class RemoteAudioPlayer {
             }
             self.microphoneActive = true
             // The category must change before a tap can exist, and the engine
-            // has to restart for it to take effect.
+            // has to restart for it to take effect. Reset only as a second
+            // attempt: resetting first threw away the graph the restart needs.
             self.player.stop()
             self.engine.stop()
-            self.engine.reset()
             self.startIfNeeded()
+            if !self.engine.isRunning {
+                self.engine.reset()
+                self.startIfNeeded()
+            }
             self.installInputTap()
             started = self.micRunning
+            if !started {
+                // Everything the failure could depend on, in one line: without
+                // it the only symptom is a generic alert on the phone.
+                let session = AVAudioSession.sharedInstance()
+                NSLog("[CrossDesk] mic start failed: engine=%d rate=%d in=%d ch=%d perm=%d",
+                      self.engine.isRunning ? 1 : 0,
+                      Int(session.sampleRate),
+                      Int(Int32(session.isInputAvailable ? 1 : 0)),
+                      Int(session.inputNumberOfChannels),
+                      Int(session.recordPermission == .granted ? 1 : 0))
+            }
         }
         return started
     }
@@ -556,7 +571,6 @@ private final class RemoteAudioPlayer {
             self.microphoneActive = false
             self.player.stop()
             self.engine.stop()
-            self.engine.reset()
             self.startIfNeeded()
         }
     }
@@ -564,7 +578,19 @@ private final class RemoteAudioPlayer {
     private func installInputTap() {
         guard !micRunning else { return }
         let input = engine.inputNode
-        let inputFormat = input.outputFormat(forBus: 0)
+        var inputFormat = input.outputFormat(forBus: 0)
+        if inputFormat.sampleRate <= 0 || inputFormat.channelCount == 0 {
+            // The output format of the input node is derived from the session;
+            // right after a category change it can still report zero while the
+            // node's own format is already usable.
+            let fallback = input.inputFormat(forBus: 0)
+            NSLog("[CrossDesk] input format fallback: out=%d/%d in=%d/%d",
+                  Int(inputFormat.sampleRate), Int(inputFormat.channelCount),
+                  Int(fallback.sampleRate), Int(fallback.channelCount))
+            if fallback.sampleRate > 0, fallback.channelCount > 0 {
+                inputFormat = fallback
+            }
+        }
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
               let converter = AVAudioConverter(from: inputFormat,
                                                to: Self.micFormat) else {

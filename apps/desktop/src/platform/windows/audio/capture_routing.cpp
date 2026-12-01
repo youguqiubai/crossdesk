@@ -4,10 +4,13 @@
 
 #include <audioclient.h>
 #include <audiopolicy.h>
+#include <functiondiscoverykeys_devpkey.h>
 #include <mmdeviceapi.h>
+#include <propsys.h>
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cstring>
 #include <cwctype>
 
 #include "rd_log.h"

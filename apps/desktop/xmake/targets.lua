@@ -461,7 +461,10 @@ function setup_targets()
         add_files("apps/desktop/src/virtual_audio_sink/*.cpp")
         if is_os("windows") then
             add_files("apps/desktop/src/platform/windows/virtual_audio_sink/*.cpp")
-            add_syslinks("Ole32", {public = true})
+            -- Default recording device routing and capture-session probing:
+            -- same audio plumbing, so it ships with the sink.
+            add_files("apps/desktop/src/platform/windows/audio/*.cpp")
+            add_syslinks("Ole32", "Propsys", {public = true})
         end
 
     target("virtual_audio_sink_probe")

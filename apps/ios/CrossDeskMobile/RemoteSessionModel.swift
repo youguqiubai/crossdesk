@@ -469,9 +469,11 @@ private final class RemoteAudioPlayer {
             self.player.stop()
             self.engine.stop()
             self.engine.reset()
-            self.startIfNeeded()
-            // The tap belongs to the engine that was just rebuilt.
+            self.configureSession()
+            // The tap belongs to the engine that was just rebuilt, and has to be
+            // back before it starts.
             if self.microphoneActive { self.installInputTap() }
+            self.startEngine()
         }
     }
 
@@ -540,17 +542,15 @@ private final class RemoteAudioPlayer {
                 return
             }
             self.microphoneActive = true
-            // The category must change before a tap can exist, and the engine
-            // has to restart for it to take effect. Reset only as a second
-            // attempt: resetting first threw away the graph the restart needs.
             self.player.stop()
             self.engine.stop()
-            self.startIfNeeded()
-            if !self.engine.isRunning {
-                self.engine.reset()
-                self.startIfNeeded()
-            }
+            // Order matters: category, then the input node and its tap, then
+            // start. Starting first builds an output-only I/O unit and the input
+            // node then reports zero channels for the rest of the session, which
+            // is exactly what the device log showed.
+            self.configureSession()
             self.installInputTap()
+            self.startEngine()
             started = self.micRunning
             if !started {
                 // Everything the failure could depend on, in one line: without
@@ -574,7 +574,8 @@ private final class RemoteAudioPlayer {
             self.microphoneActive = false
             self.player.stop()
             self.engine.stop()
-            self.startIfNeeded()
+            self.configureSession()
+            self.startEngine()
         }
     }
 
@@ -658,10 +659,9 @@ private final class RemoteAudioPlayer {
                     count: Int(output.frameLength) * MemoryLayout<Int16>.size)
     }
 
-    private func startIfNeeded() {
-        // Recording keeps the engine alive even when playback is muted: the
-        // input tap lives on this same engine.
-        guard enabled || microphoneActive, !engine.isRunning else { return }
+    /// Applies the category the current mode needs. Split out because a category
+    /// change has to happen before the input node is created.
+    private func configureSession() {
         do {
             let session = AVAudioSession.sharedInstance()
             let wanted: AVAudioSession.Category =
@@ -669,7 +669,6 @@ private final class RemoteAudioPlayer {
             if session.category != wanted {
                 // The I/O unit keeps the old category's layout while the session
                 // stays active, which leaves the input node with no channels.
-                // Deactivating first is the documented way to make it apply.
                 try? session.setActive(false, options: [.notifyOthersOnDeactivation])
             }
             if microphoneActive {
@@ -683,15 +682,37 @@ private final class RemoteAudioPlayer {
                                         options: [.mixWithOthers])
             }
             try session.setActive(true)
+        } catch {
+            NSLog("[CrossDesk] audio session configure failed: %@",
+                  error.localizedDescription)
+        }
+    }
+
+    private func startEngine() {
+        guard !engine.isRunning else {
+            if !player.isPlaying, enabled || microphoneActive { player.play() }
+            return
+        }
+        do {
             try engine.start()
             player.play()
         } catch {
-            // A category change can leave the engine holding the old graph;
-            // reset so the retry in pump() starts from a clean state.
-            engine.reset()
             NSLog("[CrossDesk] audio engine start failed: %@",
                   error.localizedDescription)
         }
+    }
+
+    private func startIfNeeded() {
+        // Recording keeps the engine alive even when playback is muted: the
+        // input tap lives on this same engine.
+        guard enabled || microphoneActive else { return }
+        configureSession()
+        if microphoneActive, !micRunning {
+            // Same ordering rule as startMicrophone: the node has to be in the
+            // graph before the engine builds its I/O unit.
+            installInputTap()
+        }
+        startEngine()
     }
 }
 

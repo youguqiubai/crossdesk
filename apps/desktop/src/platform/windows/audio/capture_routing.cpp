@@ -4,9 +4,8 @@
 
 #include <audioclient.h>
 #include <audiopolicy.h>
-#include <functiondiscoverykeys_devpkey.h>
 #include <mmdeviceapi.h>
-#include <propsys.h>
+#include <propvarutil.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -19,6 +18,12 @@ namespace crossdesk {
 namespace {
 
 using Microsoft::WRL::ComPtr;
+
+// PKEY_Device_FriendlyName, spelled out here: the SDK header that defines it
+// does not survive being included next to mmdeviceapi.h in this toolchain.
+const PROPERTYKEY kFriendlyName = {
+    {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}},
+    14};
 
 // Undocumented but stable since Windows 7: the object that owns the default
 // endpoint policy. There is no public API for changing the default device.
@@ -84,7 +89,7 @@ std::wstring FriendlyName(IMMDevice* device) {
   PROPVARIANT value{};
   PropVariantInit(&value);
   std::wstring name;
-  if (SUCCEEDED(store->GetValue(PKEY_Device_FriendlyName, &value)) &&
+  if (SUCCEEDED(store->GetValue(kFriendlyName, &value)) &&
       value.vt == VT_LPWSTR && value.pwszVal) {
     name = value.pwszVal;
   }

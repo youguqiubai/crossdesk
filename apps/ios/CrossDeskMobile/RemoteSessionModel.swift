@@ -426,6 +426,37 @@ private final class RemoteAudioPlayer {
         }
     }
 
+    /// The system took the session away. Drop buffered audio: replaying it
+    /// after the interruption would put the stream behind the live edge.
+    func prepareForInterruption() {
+        queue.async {
+            self.generation &+= 1
+            self.pending.removeAll(keepingCapacity: true)
+            self.scheduled = 0
+            self.primed = false
+            self.player.stop()
+            self.engine.stop()
+        }
+    }
+
+    /// Re-asserts the category and restarts the engine after an interruption,
+    /// a route change or a media-services reset. Synchronous so the caller can
+    /// reinstall the microphone tap as soon as the category is back.
+    func recoverSession() {
+        queue.sync {
+            guard self.enabled || self.microphoneActive else { return }
+            self.generation &+= 1
+            self.pending.removeAll(keepingCapacity: true)
+            self.scheduled = 0
+            self.primed = false
+            self.targetDepth = Self.initialDepth
+            self.player.stop()
+            self.engine.stop()
+            self.engine.reset()
+            self.startIfNeeded()
+        }
+    }
+
     private func resetPlayback() {
         generation &+= 1
         pending.removeAll(keepingCapacity: true)
@@ -633,6 +664,11 @@ struct SignalServerConfiguration: Equatable {
 }
 
 final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDelegate {
+    override init() {
+        super.init()
+        observeAudioSession()
+    }
+
     private let privacyPreferences = PrivacyPreferences()
     @Published private(set) var hasNetworkConsent = PrivacyPreferences().hasNetworkConsent
     @Published private var privacyNotice = PrivacyNoticeState(
@@ -711,6 +747,10 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     private var appIsActive = false
     private lazy var audioPlayer = RemoteAudioPlayer()
     private lazy var microphone = RemoteMicrophone()
+    private var audioSessionObservers: [NSObjectProtocol] = []
+    // A route change fires several notifications in a burst, and the recovery
+    // itself reconfigures the session, so bursts must not re-enter.
+    private var lastAudioRecovery = Date.distantPast
     // Logs once per activation instead of per frame: the capture callback runs
     // at the buffer rate and would flood the device log.
     private var microphoneLoggedFirstFrame = false
@@ -786,6 +826,9 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     }
 
     deinit {
+        for observer in audioSessionObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
         privacyTimer?.invalidate()
         presenceTimer?.invalidate()
         remoteVersionCheckTask?.cancel()
@@ -1691,6 +1734,91 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
 
     func clearMicrophoneStatus() {
         microphoneStatus = ""
+    }
+
+    /// Audio survives things the code cannot prevent: phone calls, headphone
+    /// plug/unplug, a system-wide media reset. None of them restart an engine
+    /// or reinstall a tap, so without these observers the microphone goes quiet
+    /// until the user toggles it twice.
+    private func observeAudioSession() {
+        let center = NotificationCenter.default
+        audioSessionObservers.append(center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil, queue: .main
+        ) { [weak self] note in
+            self?.handleAudioInterruption(note)
+        })
+        audioSessionObservers.append(center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] note in
+            self?.handleAudioRouteChange(note)
+        })
+        audioSessionObservers.append(center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.recoverAudio(rebuildMicrophone: true)
+        })
+    }
+
+    private func handleAudioInterruption(_ note: Notification) {
+        guard let info = note.userInfo,
+              let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        switch type {
+        case .began:
+            // The system has already silenced output; discard the cushion so
+            // playback resumes at the live edge instead of replaying it.
+            audioPlayer.prepareForInterruption()
+        case .ended:
+            let rawOptions = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
+            guard options.contains(.shouldResume) else {
+                NSLog("[CrossDesk] audio interruption ended without resume permission")
+                return
+            }
+            recoverAudio(rebuildMicrophone: true)
+        @unknown default:
+            break
+        }
+    }
+
+    private func handleAudioRouteChange(_ note: Notification) {
+        guard let info = note.userInfo,
+              let raw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+        switch reason {
+        // .categoryChange is deliberately absent: our own microphone toggle
+        // posts it, and recovering on it would loop.
+        case .newDeviceAvailable, .oldDeviceUnavailable, .override,
+             .routeConfigurationChange:
+            // The input node's format belongs to the old route, so the tap has
+            // to be rebuilt even when the microphone still looks enabled.
+            recoverAudio(rebuildMicrophone: true)
+        default:
+            break
+        }
+    }
+
+    private func recoverAudio(rebuildMicrophone: Bool) {
+        let now = Date()
+        guard now.timeIntervalSince(lastAudioRecovery) > 1.0 else { return }
+        lastAudioRecovery = now
+        NSLog("[CrossDesk] recovering audio after a system change")
+        // Re-asserts the category and restarts the engine synchronously, so the
+        // tap below is installed into a live play-and-record session.
+        audioPlayer.recoverSession()
+        guard rebuildMicrophone, microphoneEnabled else { return }
+        microphone.stop()
+        guard microphone.start() else {
+            NSLog("[CrossDesk] microphone did not survive the system change")
+            stopMicrophone()
+            microphoneStatus = NSLocalizedString(
+                "音频设备已变更，麦克风已停止，请重新开启", comment: "")
+            return
+        }
+        microphoneLoggedFirstFrame = false
     }
 
     func rtcBridge(_ bridge: CrossDeskRTCBridge, didChangeIdentityStorageError hasError: Bool) {

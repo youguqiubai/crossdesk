@@ -322,25 +322,13 @@ private final class RemoteAudioPlayer {
         }
     }
 
-    /// Switches the shared session between playback-only and play-and-record.
-    ///
-    /// A category change restarts the audio unit, so the engine is torn down and
-    /// rebuilt here; the caller installs the input tap only after this returns,
-    /// otherwise the tap is lost with the restarted engine.
-    func setMicrophoneActive(_ value: Bool) {
-        // Synchronous on purpose: the caller installs the input tap right after
-        // this returns, and a tap installed before the category switch throws.
-        queue.sync {
-            guard self.microphoneActive != value else { return }
-            self.microphoneActive = value
-            self.resetPlayback()
-            self.startIfNeeded()
-        }
-    }
-
     func endSession() {
         queue.async {
             self.enabled = false
+            // The engine stays alive while the microphone is active, so the tap
+            // has to go with the session, not only with the toggle.
+            self.removeInputTap()
+            self.microphoneActive = false
             self.resetPlayback()
             try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
         }
@@ -482,6 +470,8 @@ private final class RemoteAudioPlayer {
             self.engine.stop()
             self.engine.reset()
             self.startIfNeeded()
+            // The tap belongs to the engine that was just rebuilt.
+            if self.microphoneActive { self.installInputTap() }
         }
     }
 
@@ -522,6 +512,123 @@ private final class RemoteAudioPlayer {
         return buffer
     }
 
+    // MARK: - Microphone (captured on the playback engine)
+
+    private static let micFormat = AVAudioFormat(commonFormat: .pcmFormatInt16,
+                                                 sampleRate: 48_000,
+                                                 channels: 1,
+                                                 interleaved: true)!
+    private static let micPacketSamples = 480
+
+    private var micRunning = false
+    private var micPending = Data()
+    private var micSink: ((Data) -> Void)?
+    private var micConverter: AVAudioConverter?
+
+    /// Starts capture on the same engine that plays. Returns false when the
+    /// input node reports no usable format, which happens when the category
+    /// switch did not take effect.
+    func startMicrophone(_ onSamples: @escaping (Data) -> Void) -> Bool {
+        var started = false
+        queue.sync {
+            self.micSink = onSamples
+            guard !self.micRunning else {
+                started = true
+                return
+            }
+            self.microphoneActive = true
+            // The category must change before a tap can exist, and the engine
+            // has to restart for it to take effect.
+            self.player.stop()
+            self.engine.stop()
+            self.engine.reset()
+            self.startIfNeeded()
+            self.installInputTap()
+            started = self.micRunning
+        }
+        return started
+    }
+
+    func stopMicrophone() {
+        queue.sync {
+            guard self.microphoneActive else { return }
+            self.removeInputTap()
+            self.microphoneActive = false
+            self.player.stop()
+            self.engine.stop()
+            self.engine.reset()
+            self.startIfNeeded()
+        }
+    }
+
+    private func installInputTap() {
+        guard !micRunning else { return }
+        let input = engine.inputNode
+        let inputFormat = input.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
+              let converter = AVAudioConverter(from: inputFormat,
+                                               to: Self.micFormat) else {
+            NSLog("[CrossDesk] microphone tap unavailable: %d Hz %d ch",
+                  Int(inputFormat.sampleRate), Int(inputFormat.channelCount))
+            return
+        }
+        micConverter = converter
+        micPending.removeAll(keepingCapacity: true)
+        input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) {
+            [weak self] buffer, _ in
+            guard let self, let chunk = Self.convertMic(buffer, using: converter) else { return }
+            self.queue.async { self.ingestMic(chunk) }
+        }
+        micRunning = true
+        NSLog("[CrossDesk] microphone attached to the playback engine")
+    }
+
+    private func removeInputTap() {
+        guard micRunning else { return }
+        micRunning = false
+        engine.inputNode.removeTap(onBus: 0)
+        micConverter = nil
+        micPending.removeAll(keepingCapacity: false)
+    }
+
+    /// Queues converted audio and emits whole encoder frames.
+    private func ingestMic(_ chunk: Data) {
+        micPending.append(chunk)
+        if micPending.count > 96_000 {
+            micPending.removeAll(keepingCapacity: true)
+            return
+        }
+        let packetBytes = Self.micPacketSamples * MemoryLayout<Int16>.size
+        while micPending.count >= packetBytes {
+            micSink?(Data(micPending.prefix(packetBytes)))
+            micPending.removeFirst(packetBytes)
+        }
+    }
+
+    private static func convertMic(_ buffer: AVAudioPCMBuffer,
+                                   using converter: AVAudioConverter) -> Data? {
+        let ratio = micFormat.sampleRate / buffer.format.sampleRate
+        let capacity =
+            AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 32
+        guard let output = AVAudioPCMBuffer(pcmFormat: micFormat,
+                                            frameCapacity: capacity) else { return nil }
+        var supplied = false
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, outStatus in
+            if supplied {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+        guard status != .error, output.frameLength > 0,
+              let samples = output.int16ChannelData?[0] else { return nil }
+        return Data(bytes: samples,
+                    count: Int(output.frameLength) * MemoryLayout<Int16>.size)
+    }
+
     private func startIfNeeded() {
         // Recording keeps the engine alive even when playback is muted: the
         // input tap lives on this same engine.
@@ -529,9 +636,10 @@ private final class RemoteAudioPlayer {
         do {
             let session = AVAudioSession.sharedInstance()
             if microphoneActive {
-                // .voiceChat engages the system echo canceller, which is what
-                // stops the host's own audio from travelling back as our voice.
-                try session.setCategory(.playAndRecord, mode: .voiceChat,
+                // .default keeps the media output path: .voiceChat engaged the
+                // voice-processing unit, which silenced this engine's output
+                // once the input side claimed the session.
+                try session.setCategory(.playAndRecord, mode: .default,
                                         options: [.defaultToSpeaker, .allowBluetooth])
             } else {
                 try session.setCategory(.playback, mode: .moviePlayback,
@@ -550,130 +658,15 @@ private final class RemoteAudioPlayer {
     }
 }
 
-/// Captures the phone microphone as 48 kHz, mono, signed 16-bit PCM.
-///
-/// Routing is not managed here on purpose: the shared AVAudioSession is owned by
-/// RemoteAudioPlayer, which has to be in `.playAndRecord` before a tap can even
-/// be installed. This class only runs its own engine and converts whatever the
-/// device produces into the one format the wire carries.
-private final class RemoteMicrophone {
-    private let engine = AVAudioEngine()
-    private let queue = DispatchQueue(label: "cn.crossdesk.mobile.mic")
-    private var running = false
-    private static let outputFormat = AVAudioFormat(commonFormat: .pcmFormatInt16,
-                                             sampleRate: 48_000,
-                                             channels: 1,
-                                             interleaved: true)!
-    // The Opus encoder in minirtc accepts exactly one 10 ms frame per call and
-    // rejects anything else, so the callback rate of the audio engine must not
-    // decide the packet size. Samples accumulate here and leave in 480-sample
-    // units; the remainder waits for the next buffer.
-    private static let samplesPerPacket = 480
-    private var pending = Data()
-
-    /// Receives whole encoder frames (480 samples, 960 bytes) on the capture
-    /// queue.
-    var onSamples: ((Data) -> Void)?
-
+/// Microphone permission only. Capture lives on the playback engine: a second
+/// AVAudioEngine on the same session competes for the I/O unit, and with voice
+/// processing engaged the player reported as running while emitting silence.
+private enum RemoteMicrophone {
     static func requestPermission(_ completion: @escaping (Bool) -> Void) {
         if #available(iOS 17.0, *) {
             AVAudioApplication.requestRecordPermission(completionHandler: completion)
         } else {
             AVAudioSession.sharedInstance().requestRecordPermission(completion)
-        }
-    }
-
-    func start() -> Bool {
-        var started = false
-        queue.sync {
-            guard !running else {
-                started = true
-                return
-            }
-            let input = engine.inputNode
-            let inputFormat = input.outputFormat(forBus: 0)
-            // A session that is not in a record category reports 0 Hz, and
-            // installTap raises an Objective-C exception in that state, which
-            // Swift cannot catch. Bail out before touching the node.
-            guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
-                  let converter = AVAudioConverter(from: inputFormat,
-                                                   to: Self.outputFormat) else {
-                return
-            }
-            input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) {
-                [weak self] buffer, _ in
-                // The tap buffer is only valid inside this callback, so convert
-                // here and hand the copied bytes to the serial queue that owns
-                // the packet buffer.
-                guard let self,
-                      let chunk = Self.convert(buffer, using: converter) else { return }
-                self.queue.async { self.ingest(chunk) }
-            }
-            pending.removeAll(keepingCapacity: true)
-            do {
-                try engine.start()
-                running = true
-                started = true
-            } catch {
-                input.removeTap(onBus: 0)
-            }
-        }
-        return started
-    }
-
-    func stop() {
-        queue.sync {
-            guard running else { return }
-            running = false
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-            pending.removeAll(keepingCapacity: false)
-        }
-    }
-
-    /// Downmixes and resamples into the wire format so the host never has to
-    /// guess, and so a 44.1 kHz route does not arrive pitched up. Runs on the
-    /// capture thread and touches no shared state.
-    private static func convert(_ buffer: AVAudioPCMBuffer,
-                                using converter: AVAudioConverter) -> Data? {
-        let ratio = outputFormat.sampleRate / buffer.format.sampleRate
-        let capacity =
-            AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 32
-        guard let output = AVAudioPCMBuffer(pcmFormat: outputFormat,
-                                            frameCapacity: capacity) else { return nil }
-        var supplied = false
-        var error: NSError?
-        let status = converter.convert(to: output, error: &error) { _, outStatus in
-            if supplied {
-                outStatus.pointee = .noDataNow
-                return nil
-            }
-            supplied = true
-            outStatus.pointee = .haveData
-            return buffer
-        }
-        guard status != .error, output.frameLength > 0,
-              let samples = output.int16ChannelData?[0] else { return nil }
-        let byteCount = Int(output.frameLength) * MemoryLayout<Int16>.size
-        return Data(bytes: samples, count: byteCount)
-    }
-
-    /// Queues converted audio and emits whole encoder frames. Runs on `queue`,
-    /// which keeps `pending` away from the capture thread.
-    private func ingest(_ chunk: Data) {
-        pending.append(chunk)
-
-        // One second of audio is already far beyond any useful latency, so a
-        // stalled consumer is dropped rather than allowed to grow the buffer.
-        if pending.count > 96_000 {
-            pending.removeAll(keepingCapacity: true)
-            return
-        }
-
-        let packetBytes = Self.samplesPerPacket * MemoryLayout<Int16>.size
-        while pending.count >= packetBytes {
-            onSamples?(Data(pending.prefix(packetBytes)))
-            pending.removeFirst(packetBytes)
         }
     }
 }
@@ -780,7 +773,6 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     let appUpdates = AppUpdateChecker()
     private var appIsActive = false
     private lazy var audioPlayer = RemoteAudioPlayer()
-    private lazy var microphone = RemoteMicrophone()
     private var audioSessionObservers: [NSObjectProtocol] = []
     // A route change fires several notifications in a burst, and the recovery
     // itself reconfigures the session, so bursts must not re-enter.
@@ -1732,7 +1724,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
                   isConnected ? 1 : 0, hasNetworkConsent ? 1 : 0, microphoneEnabled ? 1 : 0)
             return
         }
-        microphone.onSamples = { [weak self] data in
+        let sink: (Data) -> Void = { [weak self] data in
             guard let self, self.microphoneEnabled, self.isConnected,
                   self.hasNetworkConsent, !self.privacyScreen.unlockNotice else { return }
             if !self.microphoneLoggedFirstFrame {
@@ -1741,12 +1733,9 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
             }
             self.bridge.sendMicrophonePCM(data)
         }
-        // The player owns the shared session, so its category has to switch to
-        // play-and-record before the input tap can be installed at all.
-        audioPlayer.setMicrophoneActive(true)
-        guard microphone.start() else {
+        guard audioPlayer.startMicrophone(sink) else {
             NSLog("[CrossDesk] microphone start failed")
-            audioPlayer.setMicrophoneActive(false)
+            audioPlayer.stopMicrophone()
             microphoneStatus = NSLocalizedString(
                 "麦克风启动失败，请检查系统音频设置", comment: "")
             return
@@ -1759,9 +1748,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
 
     private func stopMicrophone() {
         guard microphoneEnabled else { return }
-        microphone.stop()
-        microphone.onSamples = nil
-        audioPlayer.setMicrophoneActive(false)
+        audioPlayer.stopMicrophone()
         microphoneEnabled = false
         microphoneLoggedFirstFrame = false
         NSLog("[CrossDesk] microphone stopped")
@@ -1841,18 +1828,10 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
         guard now.timeIntervalSince(lastAudioRecovery) > 1.0 else { return }
         lastAudioRecovery = now
         NSLog("[CrossDesk] recovering audio after a system change")
-        // Re-asserts the category and restarts the engine synchronously, so the
-        // tap below is installed into a live play-and-record session.
+        // Re-asserts the category, restarts the engine and reinstalls the input
+        // tap when the microphone is on.
         audioPlayer.recoverSession()
         guard rebuildMicrophone, microphoneEnabled else { return }
-        microphone.stop()
-        guard microphone.start() else {
-            NSLog("[CrossDesk] microphone did not survive the system change")
-            stopMicrophone()
-            microphoneStatus = NSLocalizedString(
-                "音频设备已变更，麦克风已停止，请重新开启", comment: "")
-            return
-        }
         microphoneLoggedFirstFrame = false
     }
 

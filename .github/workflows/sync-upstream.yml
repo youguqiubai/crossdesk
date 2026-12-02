@@ -1,0 +1,48 @@
+name: sync-upstream
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: merge upstream
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/kunkundi/crossdesk.git || true
+
+          # --force is required: upstream republishes the moving `latest` tag on
+          # every release, and a plain fetch --tags exits 1 with
+          # "would clobber existing tag" before the merge is ever attempted.
+          git fetch upstream --tags --prune --force
+
+          git checkout mcp
+
+          if ! git merge --no-edit -m "chore: sync upstream" upstream/mcp; then
+            echo "::error::merge conflict with upstream; resolve on a branch"
+            git diff --name-only --diff-filter=U
+            git merge --abort || true
+            exit 1
+          fi
+
+          git remote set-url origin "https://x-access-token:${SYNC_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push origin mcp
+          # Tags are advisory: a rejected tag must not mark the branch sync failed.
+          git push origin --tags --force || echo "::warning::tag push skipped"

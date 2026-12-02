@@ -1511,6 +1511,11 @@ private struct FloatingSessionMenu: View {
                         symbol: session.audioEnabled ? "speaker.wave.2" : "speaker.slash",
                         action: session.toggleAudio
                     )
+                    FloatingControlButton(
+                        title: NSLocalizedString("麦克风", comment: ""),
+                        symbol: session.microphoneEnabled ? "mic.fill" : "mic.slash",
+                        selected: session.microphoneEnabled
+                    ) { session.toggleMicrophone() }
                     FloatingControlButton(title: NSLocalizedString("发送文件", comment: ""),
                                           symbol: "folder.badge.plus",
                                           action: chooseFile)

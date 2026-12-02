@@ -41,6 +41,9 @@ using crossdesk::RemoteAction;
 using crossdesk::ServiceCommandFlag;
 using crossdesk::kFileAckMagic;
 using crossdesk::kAudioStream;
+using crossdesk::kMicrophoneStream;
+using crossdesk::MicrophoneControl;
+using crossdesk::MicrophoneState;
 using crossdesk::kClipboardStream;
 using crossdesk::kControlStream;
 using crossdesk::kDataStream;
@@ -1019,6 +1022,38 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   [self sendMessage:frame.to_json() reliable:YES stream:kMouseStream];
 }
 
+- (void)requestMicrophone:(uint32_t)requestID {
+  if (!requestID) return;
+  RemoteAction action{};
+  action.type = ControlType::microphone_request;
+  action.microphone = MicrophoneControl{requestID, MicrophoneState::ready};
+  [self sendMessage:action.to_json() reliable:YES stream:crossdesk::kControlStream];
+}
+
+- (void)releaseMicrophone:(uint32_t)requestID {
+  if (!requestID) return;
+  RemoteAction action{};
+  action.type = ControlType::microphone_request;
+  action.microphone = MicrophoneControl{requestID, MicrophoneState::off};
+  [self sendMessage:action.to_json() reliable:YES stream:crossdesk::kControlStream];
+}
+
+- (BOOL)sendMicrophonePCM:(NSData *)pcm {
+  if (pcm.length == 0) return NO;
+  const uint64_t generation = _activeControllerGeneration.load();
+  // The block keeps pcm alive; the frame borrows its bytes only while the
+  // queue task runs, which is why the NSData is captured instead of a pointer.
+  dispatch_async(_rtcQueue, ^{
+    if (![self isControllerGenerationActive:generation] || !self->_state->controller_peer) return;
+    MiniRtcAudioFrame frame{};
+    frame.data = static_cast<const char *>(pcm.bytes);
+    frame.size = pcm.length;
+    frame.captured_timestamp = MiniRtcGetSystemTimeMicros(self->_state->controller_peer);
+    MiniRtcSendAudioFrameToPeer(self->_state->controller_peer, &frame, kMicrophoneStream, "", 0);
+  });
+  return YES;
+}
+
 - (void)sendPointerAtX:(float)x
                      y:(float)y
                 action:(CrossDeskPointerAction)action {
@@ -1367,6 +1402,9 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   // This native iOS peer is controller-only and does not publish a local
   // display. Remote display receivers are created from the host's SDP.
   MiniRtcAddAudioStream(_state->controller_peer, kAudioStream);
+  // Send-only: the controller microphone is captured on the playback engine and
+  // forwarded here, then pushed into the host's virtual cable.
+  MiniRtcAddAudioStream(_state->controller_peer, kMicrophoneStream);
   MiniRtcAddDataStream(_state->controller_peer, kDataStream, false);
   MiniRtcAddDataStream(_state->controller_peer, kMouseStream, true);
   MiniRtcAddDataStream(_state->controller_peer, kKeyboardStream, true);
@@ -1995,6 +2033,17 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
         id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
         if ([delegate respondsToSelector:@selector(rtcBridge:didUpdateRemoteVideoEncoder:)])
           [delegate rtcBridge:self didUpdateRemoteVideoEncoder:encoder ?: @""];
+      });
+      return;
+    }
+    if (action.type == ControlType::microphone_status) {
+      const uint32_t requestID = action.microphone.request_id;
+      const bool ready = action.microphone.state == MicrophoneState::ready;
+      DispatchMain(^{
+        if (![self isControllerGenerationActive:generation]) return;
+        id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
+        if ([delegate respondsToSelector:@selector(rtcBridge:didResolveMicrophoneRequest:ready:)])
+          [delegate rtcBridge:self didResolveMicrophoneRequest:requestID ready:ready ? YES : NO];
       });
       return;
     }

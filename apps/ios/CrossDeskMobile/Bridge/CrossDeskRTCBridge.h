@@ -128,6 +128,11 @@ typedef struct {
                    sequence:(uint32_t)sequence;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didReceiveAudioPCM:(NSData *)pcmData;
+/// Reply to a pending microphone_request. ready=NO means the host refused the
+/// microphone (busy or unavailable), so the controller must not start capture.
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge
+    didResolveMicrophoneRequest:(uint32_t)requestID
+                          ready:(BOOL)ready;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didReceiveClipboardText:(NSString *)text;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
@@ -210,6 +215,16 @@ typedef struct {
     NS_SWIFT_NAME(gameControl(_:x:y:binding:pointerX:pointerY:));
 - (void)sendTouchContacts:(NSArray<NSArray<NSNumber *> *> *)contacts display:(NSInteger)display
     NS_SWIFT_NAME(sendTouch(contacts:display:));
+/// Asks the host to open its virtual microphone for this controller.
+/// requestID must be non-zero and is echoed back through
+/// rtcBridge:didResolveMicrophoneRequest:ready:.
+- (void)requestMicrophone:(uint32_t)requestID
+    NS_SWIFT_NAME(requestMicrophone(requestID:));
+- (void)releaseMicrophone:(uint32_t)requestID
+    NS_SWIFT_NAME(releaseMicrophone(requestID:));
+/// Controller microphone audio: 48 kHz, mono, signed 16-bit little-endian PCM.
+/// Each call must carry a whole number of 10 ms frames (960 bytes).
+- (BOOL)sendMicrophonePCM:(NSData *)pcm;
 - (void)sendPointerAtX:(float)x
                      y:(float)y
                 action:(CrossDeskPointerAction)action

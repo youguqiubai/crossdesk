@@ -6,6 +6,61 @@ import Network
 import Security
 import UIKit
 
+private let kInputModeKey = "crossdesk.mobile.input-mode"
+
+/// How the viewer's fingers reach the host.
+enum RemoteInputMode: String, CaseIterable, Identifiable {
+  /// Fingers emulated a mouse: single finger moves, two fingers scroll.
+  case touch
+  /// Fingers are sent as native touch; the host's gesture engine interprets
+  /// swipes and pinches the way it would on a touch-screen PC.
+  case passthrough
+  /// A physical mouse and keyboard drive the host; touch gestures are off.
+  case external
+
+  var id: String { rawValue }
+
+  var title: String {
+    switch self {
+    case .touch: return NSLocalizedString("触摸模式", comment: "")
+    case .passthrough: return NSLocalizedString("触控直传", comment: "")
+    case .external: return NSLocalizedString("键鼠模式", comment: "")
+    }
+  }
+
+  var detail: String {
+    switch self {
+    case .touch:
+      return NSLocalizedString("手指模拟鼠标：单指移动，双指滚动。", comment: "")
+    case .passthrough:
+      return NSLocalizedString("触摸原样传给电脑，由电脑识别滑动和缩放。", comment: "")
+    case .external:
+      return NSLocalizedString("使用外接鼠标键盘，触摸手势关闭。", comment: "")
+    }
+  }
+
+  private static let defaultsKey = kInputModeKey
+
+  /// Cycles through the modes in the order a viewer is most likely to want:
+  /// emulated mouse first, then raw touch, then a physical mouse.
+  var next: RemoteInputMode {
+    switch self {
+    case .touch: return .passthrough
+    case .passthrough: return .external
+    case .external: return .touch
+    }
+  }
+
+  static var saved: RemoteInputMode {
+    get {
+      guard let raw = UserDefaults.standard.string(forKey: defaultsKey),
+            let mode = RemoteInputMode(rawValue: raw) else { return .touch }
+      return mode
+    }
+    set { UserDefaults.standard.set(newValue.rawValue, forKey: defaultsKey) }
+  }
+}
+
 enum MouseControlMode: String, CaseIterable, Identifiable {
     case relative
     case absolute
@@ -193,7 +248,37 @@ private final class RemoteAudioPlayer {
     private let format = AVAudioFormat(standardFormatWithSampleRate: 48_000,
                                        channels: 1)!
     private var enabled = true
-    private var queuedBuffers = 0
+    // The microphone and playback share one AVAudioSession. Which category the
+    // session takes is decided here, because only one of them can own it.
+    private var microphoneActive = false
+
+    // Jitter buffer. Packets arrive at 100 Hz over the network, and handing each
+    // one straight to the player turns every scheduling hiccup into an audible
+    // gap. They queue here instead and are released at a steady depth.
+    private var pending: [Data] = []       // decoded, not yet scheduled
+    private var scheduled = 0              // scheduled, not yet rendered
+    private var targetDepth = RemoteAudioPlayer.initialDepth
+    private var primed = false
+    private var lastAdaptation = Date.distantPast
+    private var lastTrim = Date.distantPast
+    // Bumped whenever playback is torn down so completions from the old
+    // timeline are ignored instead of corrupting the depth counter.
+    private var generation = 0
+    // Playout health, reported every few seconds so a silent session can be
+    // diagnosed without listening to it.
+    private var underrunTotal = 0
+    private var droppedTotal = 0
+    private var silenceTotal = 0
+    private var lastTelemetry = Date()
+
+    // 30 ms absorbs ordinary jitter. The range lets a bad path grow the cushion
+    // and settle back once the path recovers.
+    private static let initialDepth = 3
+    private static let maxDepth = 8
+    // Half a second of backlog means the clock is running away; keep a short
+    // burst and drop the rest instead of accumulating latency forever.
+    private static let maxPending = 50
+    private static let silencePacket = Data(count: 480 * MemoryLayout<Int16>.size)
 
     init() {
         engine.attach(player)
@@ -205,10 +290,8 @@ private final class RemoteAudioPlayer {
             self.enabled = value
             if value {
                 self.startIfNeeded()
-            } else {
-                self.player.stop()
-                self.engine.stop()
-                self.queuedBuffers = 0
+            } else if !self.microphoneActive {
+                self.resetPlayback()
             }
         }
     }
@@ -216,56 +299,406 @@ private final class RemoteAudioPlayer {
     func endSession() {
         queue.async {
             self.enabled = false
-            self.player.stop()
-            self.engine.stop()
-            self.queuedBuffers = 0
+            // The engine stays alive while the microphone is active, so the tap
+            // has to go with the session, not only with the toggle.
+            self.removeInputTap()
+            self.microphoneActive = false
+            self.resetPlayback()
             try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
         }
     }
 
     func enqueue(_ data: Data) {
-        guard !data.isEmpty, data.count.isMultiple(of: MemoryLayout<Int16>.size),
-              let frameCount = AVAudioFrameCount(exactly: data.count / MemoryLayout<Int16>.size) else { return }
+        guard !data.isEmpty, data.count.isMultiple(of: MemoryLayout<Int16>.size) else { return }
         queue.async {
-            guard self.enabled, self.queuedBuffers < 80 else { return }
-            self.startIfNeeded()
-            guard self.engine.isRunning,
-                  let buffer = AVAudioPCMBuffer(pcmFormat: self.format,
-                                                frameCapacity: frameCount),
-                  let samples = buffer.floatChannelData?[0] else { return }
-            buffer.frameLength = buffer.frameCapacity
-            data.withUnsafeBytes { bytes in
-                // MiniRTC delivers native-endian signed 16-bit PCM. Data's
-                // storage may be unaligned, including for short inline values.
-                for index in 0..<Int(frameCount) {
-                    let sample = bytes.loadUnaligned(
-                        fromByteOffset: index * MemoryLayout<Int16>.size, as: Int16.self)
-                    samples[index] = Float(sample) / 32_768.0
+            guard self.enabled else { return }
+            self.pending.append(data)
+            self.balanceBacklog()
+            if !self.primed {
+                // Wait for a full cushion before making sound: starting on the
+                // first packet guarantees an immediate underrun.
+                guard self.pending.count >= self.targetDepth else { return }
+                self.primed = true
+                self.startIfNeeded()
+            }
+            self.pump()
+            self.relaxDepthIfStable()
+            self.reportTelemetryIfDue()
+        }
+    }
+
+    /// One line every five seconds: depth against target, plus how often the
+    /// buffer had to correct itself. A steady depth with flat counters means
+    /// playout is behaving, regardless of what the audio sounds like.
+    private func reportTelemetryIfDue() {
+        let now = Date()
+        guard now.timeIntervalSince(lastTelemetry) >= 5 else { return }
+        lastTelemetry = now
+        NSLog("[CrossDesk] playback depth=%d/%d underruns=%d dropped=%d silence=%d",
+              pending.count, targetDepth, underrunTotal, droppedTotal, silenceTotal)
+    }
+
+    /// Hands packets to the player only while the in-flight depth is below the
+    /// target, which is what turns arrival timing into playout timing.
+    private func pump() {
+        // A category switch or route change can stop the engine, and a failed
+        // activation would otherwise leave every buffer scheduled into silence
+        // because priming happens only once.
+        if primed, !engine.isRunning {
+            startIfNeeded()
+        }
+        while scheduled < targetDepth, !pending.isEmpty {
+            let packet = pending.removeFirst()
+            guard let buffer = Self.makeBuffer(packet, format: format) else { continue }
+            scheduled += 1
+            let scheduledGeneration = generation
+            player.scheduleBuffer(buffer) { [weak self] in
+                self?.queue.async {
+                    guard let self, self.generation == scheduledGeneration else { return }
+                    self.scheduled = max(0, self.scheduled - 1)
+                    if self.scheduled == 0 { self.onDrained() }
                 }
             }
-            self.queuedBuffers += 1
-            self.player.scheduleBuffer(buffer) {
-                self.queue.async {
-                    self.queuedBuffers = max(0, self.queuedBuffers - 1)
-                }
+        }
+        if primed, !player.isPlaying {
+            player.play()
+        }
+    }
+
+    /// The player ran dry. Drop the priming flag so the next packets rebuild a
+    /// cushion instead of trickling in one at a time, and widen the target a
+    /// little: underruns cluster on a struggling path.
+    private func onDrained() {
+        guard enabled else { return }
+        underrunTotal += 1
+        primed = false
+        let now = Date()
+        if now.timeIntervalSince(lastAdaptation) > 1.0, targetDepth < Self.maxDepth {
+            targetDepth += 1
+            lastAdaptation = now
+        }
+    }
+
+    /// Survived a while without underrunning: give the latency back one packet
+    /// at a time so a transient bad patch does not raise it permanently.
+    private func relaxDepthIfStable() {
+        guard targetDepth > Self.initialDepth else { return }
+        let now = Date()
+        if now.timeIntervalSince(lastAdaptation) > 20 {
+            targetDepth -= 1
+            lastAdaptation = now
+        }
+    }
+
+    /// Keeps the cushion between the watermarks. Surplus is clock drift or a
+    /// burst and is released by dropping the oldest audio; starvation is
+    /// covered with one silent frame so the timeline never runs dry.
+    private func balanceBacklog() {
+        let highWater = targetDepth + 3
+        if pending.count > highWater {
+            let now = Date()
+            // Corrections in quick succession would be heard as stutter, so at
+            // most one trim per half second even if the surplus persists.
+            if now.timeIntervalSince(lastTrim) > 0.5 {
+                lastTrim = now
+                let dropCount = pending.count - (targetDepth + 1)
+                pending.removeFirst(dropCount)
+                droppedTotal += dropCount
             }
-            if !self.player.isPlaying {
-                self.player.play()
+        } else if pending.count > Self.maxPending {
+            pending.removeFirst(pending.count - Self.maxPending)
+        }
+        // About to starve while the stream is live: a single silent frame costs
+        // 10 ms of nothing and avoids an audible gap plus a re-prime.
+        if primed, pending.isEmpty, scheduled <= 1 {
+            pending.append(Self.silencePacket)
+            silenceTotal += 1
+        }
+    }
+
+    /// The system took the session away. Drop buffered audio: replaying it
+    /// after the interruption would put the stream behind the live edge.
+    func prepareForInterruption() {
+        queue.async {
+            self.generation &+= 1
+            self.pending.removeAll(keepingCapacity: true)
+            self.scheduled = 0
+            self.primed = false
+            self.player.stop()
+            self.engine.stop()
+        }
+    }
+
+    /// Re-asserts the category and restarts the engine after an interruption,
+    /// a route change or a media-services reset. Synchronous so the caller can
+    /// reinstall the microphone tap as soon as the category is back.
+    func recoverSession() {
+        queue.sync {
+            guard self.enabled || self.microphoneActive else { return }
+            self.generation &+= 1
+            self.pending.removeAll(keepingCapacity: true)
+            self.scheduled = 0
+            self.primed = false
+            self.targetDepth = Self.initialDepth
+            self.player.stop()
+            self.engine.stop()
+            self.engine.reset()
+            self.configureSession()
+            // The tap belongs to the engine that was just rebuilt, and has to be
+            // back before it starts.
+            if self.microphoneActive { self.installInputTap() }
+            self.startEngine()
+        }
+    }
+
+    private func resetPlayback() {
+        if underrunTotal > 0 || droppedTotal > 0 || silenceTotal > 0 {
+            NSLog("[CrossDesk] playback summary underruns=%d dropped=%d silence=%d",
+                  underrunTotal, droppedTotal, silenceTotal)
+        }
+        underrunTotal = 0
+        droppedTotal = 0
+        silenceTotal = 0
+        generation &+= 1
+        pending.removeAll(keepingCapacity: true)
+        scheduled = 0
+        primed = false
+        targetDepth = Self.initialDepth
+        player.stop()
+        engine.stop()
+    }
+
+    private static func makeBuffer(_ data: Data,
+                                   format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        let frameCount = AVAudioFrameCount(data.count / MemoryLayout<Int16>.size)
+        guard frameCount > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format,
+                                            frameCapacity: frameCount),
+              let samples = buffer.floatChannelData?[0] else { return nil }
+        buffer.frameLength = buffer.frameCapacity
+        data.withUnsafeBytes { bytes in
+            // MiniRTC delivers native-endian signed 16-bit PCM. Data's storage
+            // may be unaligned, including for short inline values.
+            for index in 0..<Int(frameCount) {
+                let sample = bytes.loadUnaligned(
+                    fromByteOffset: index * MemoryLayout<Int16>.size, as: Int16.self)
+                samples[index] = Float(sample) / 32_768.0
             }
+        }
+        return buffer
+    }
+
+    // MARK: - Microphone (captured on the playback engine)
+
+    private static let micFormat = AVAudioFormat(commonFormat: .pcmFormatInt16,
+                                                 sampleRate: 48_000,
+                                                 channels: 1,
+                                                 interleaved: true)!
+    private static let micPacketSamples = 480
+
+    private var micRunning = false
+    private var micPending = Data()
+    private var micSink: ((Data) -> Void)?
+    private var micConverter: AVAudioConverter?
+    /// Numbers behind the last failed capture start, shown to the user because a
+    /// generic alert gives no way to tell a route problem from a permission one.
+    private(set) var lastMicrophoneFailure = ""
+
+    /// Starts capture on the same engine that plays. Returns false when the
+    /// input node reports no usable format, which happens when the category
+    /// switch did not take effect.
+    func startMicrophone(_ onSamples: @escaping (Data) -> Void) -> Bool {
+        var started = false
+        queue.sync {
+            self.micSink = onSamples
+            guard !self.micRunning else {
+                started = true
+                return
+            }
+            self.microphoneActive = true
+            self.player.stop()
+            self.engine.stop()
+            // Order matters: category, then the input node and its tap, then
+            // start. Starting first builds an output-only I/O unit and the input
+            // node then reports zero channels for the rest of the session, which
+            // is exactly what the device log showed.
+            self.configureSession()
+            self.installInputTap()
+            self.startEngine()
+            started = self.micRunning
+            if !started {
+                // Everything the failure could depend on, in one line: without
+                // it the only symptom is a generic alert on the phone.
+                let session = AVAudioSession.sharedInstance()
+                NSLog("[CrossDesk] mic start failed: engine=%d rate=%d in=%d ch=%d perm=%d",
+                      self.engine.isRunning ? 1 : 0,
+                      Int(session.sampleRate),
+                      Int(Int32(session.isInputAvailable ? 1 : 0)),
+                      Int(session.inputNumberOfChannels),
+                      Int(session.recordPermission == .granted ? 1 : 0))
+            }
+        }
+        return started
+    }
+
+    func stopMicrophone() {
+        queue.sync {
+            guard self.microphoneActive else { return }
+            self.removeInputTap()
+            self.microphoneActive = false
+            self.player.stop()
+            self.engine.stop()
+            self.configureSession()
+            self.startEngine()
+        }
+    }
+
+    private func installInputTap() {
+        guard !micRunning else { return }
+        let input = engine.inputNode
+        var inputFormat = input.outputFormat(forBus: 0)
+        if inputFormat.sampleRate <= 0 || inputFormat.channelCount == 0 {
+            // The output format of the input node is derived from the session;
+            // right after a category change it can still report zero while the
+            // node's own format is already usable.
+            let fallback = input.inputFormat(forBus: 0)
+            NSLog("[CrossDesk] input format fallback: out=%d/%d in=%d/%d",
+                  Int(inputFormat.sampleRate), Int(inputFormat.channelCount),
+                  Int(fallback.sampleRate), Int(fallback.channelCount))
+            if fallback.sampleRate > 0, fallback.channelCount > 0 {
+                inputFormat = fallback
+            }
+        }
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0,
+              let converter = AVAudioConverter(from: inputFormat,
+                                               to: Self.micFormat) else {
+            NSLog("[CrossDesk] microphone tap unavailable: %d Hz %d ch",
+                  Int(inputFormat.sampleRate), Int(inputFormat.channelCount))
+            return
+        }
+        micConverter = converter
+        micPending.removeAll(keepingCapacity: true)
+        input.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) {
+            [weak self] buffer, _ in
+            guard let self, let chunk = Self.convertMic(buffer, using: converter) else { return }
+            self.queue.async { self.ingestMic(chunk) }
+        }
+        micRunning = true
+        NSLog("[CrossDesk] microphone attached to the playback engine")
+    }
+
+    private func removeInputTap() {
+        guard micRunning else { return }
+        micRunning = false
+        engine.inputNode.removeTap(onBus: 0)
+        micConverter = nil
+        micPending.removeAll(keepingCapacity: false)
+    }
+
+    /// Queues converted audio and emits whole encoder frames.
+    private func ingestMic(_ chunk: Data) {
+        micPending.append(chunk)
+        if micPending.count > 96_000 {
+            micPending.removeAll(keepingCapacity: true)
+            return
+        }
+        let packetBytes = Self.micPacketSamples * MemoryLayout<Int16>.size
+        while micPending.count >= packetBytes {
+            micSink?(Data(micPending.prefix(packetBytes)))
+            micPending.removeFirst(packetBytes)
+        }
+    }
+
+    private static func convertMic(_ buffer: AVAudioPCMBuffer,
+                                   using converter: AVAudioConverter) -> Data? {
+        let ratio = micFormat.sampleRate / buffer.format.sampleRate
+        let capacity =
+            AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 32
+        guard let output = AVAudioPCMBuffer(pcmFormat: micFormat,
+                                            frameCapacity: capacity) else { return nil }
+        var supplied = false
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, outStatus in
+            if supplied {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+        guard status != .error, output.frameLength > 0,
+              let samples = output.int16ChannelData?[0] else { return nil }
+        return Data(bytes: samples,
+                    count: Int(output.frameLength) * MemoryLayout<Int16>.size)
+    }
+
+    /// Applies the category the current mode needs. Split out because a category
+    /// change has to happen before the input node is created.
+    private func configureSession() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            let wanted: AVAudioSession.Category =
+                microphoneActive ? .playAndRecord : .playback
+            if session.category != wanted {
+                // The I/O unit keeps the old category's layout while the session
+                // stays active, which leaves the input node with no channels.
+                try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+            }
+            if microphoneActive {
+                // .default keeps the media output path: .voiceChat engaged the
+                // voice-processing unit, which silenced this engine's output
+                // once the input side claimed the session.
+                try session.setCategory(.playAndRecord, mode: .default,
+                                        options: [.defaultToSpeaker, .allowBluetooth])
+            } else {
+                try session.setCategory(.playback, mode: .moviePlayback,
+                                        options: [.mixWithOthers])
+            }
+            try session.setActive(true)
+        } catch {
+            NSLog("[CrossDesk] audio session configure failed: %@",
+                  error.localizedDescription)
+        }
+    }
+
+    private func startEngine() {
+        guard !engine.isRunning else {
+            if !player.isPlaying, enabled || microphoneActive { player.play() }
+            return
+        }
+        do {
+            try engine.start()
+            player.play()
+        } catch {
+            NSLog("[CrossDesk] audio engine start failed: %@",
+                  error.localizedDescription)
         }
     }
 
     private func startIfNeeded() {
-        guard enabled, !engine.isRunning else { return }
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .moviePlayback,
-                                    options: [.mixWithOthers])
-            try session.setActive(true)
-            try engine.start()
-            player.play()
-        } catch {
-            // The next PCM packet retries activation after route changes.
+        // Recording keeps the engine alive even when playback is muted: the
+        // input tap lives on this same engine.
+        guard enabled || microphoneActive else { return }
+        configureSession()
+        if microphoneActive, !micRunning {
+            // Same ordering rule as startMicrophone: the node has to be in the
+            // graph before the engine builds its I/O unit.
+            installInputTap()
+        }
+        startEngine()
+    }
+}
+
+/// Microphone permission only. Capture lives on the playback engine: a second
+/// AVAudioEngine on the same session competes for the I/O unit, and with voice
+/// processing engaged the player reported as running while emitting silence.
+private enum RemoteMicrophone {
+    static func requestPermission(_ completion: @escaping (Bool) -> Void) {
+        if #available(iOS 17.0, *) {
+            AVAudioApplication.requestRecordPermission(completionHandler: completion)
+        } else {
+            AVAudioSession.sharedInstance().requestRecordPermission(completion)
         }
     }
 }
@@ -311,6 +744,11 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     @Published private(set) var customServer = SignalServerConfiguration.loadCustom()
     @Published var mouseControlMode = MouseControlMode.saved {
         didSet { mouseControlMode.save() }
+    }
+    /// How the viewer's fingers reach the host: emulated mouse, native touch
+    /// passthrough, or a physical mouse and keyboard.
+    @Published var inputMode = RemoteInputMode.saved {
+        didSet { RemoteInputMode.saved = inputMode }
     }
     @Published var videoAdaptationPolicy = VideoAdaptationPolicy.saved {
         didSet { videoAdaptationPolicy.save() }
@@ -369,6 +807,9 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     @Published private(set) var displaySizes: [CGSize] = []
     @Published var selectedDisplay = 0
     @Published var audioEnabled = true
+    /// Off by default: the microphone never opens until the user asks for it.
+    @Published private(set) var microphoneEnabled = false
+    @Published private(set) var microphoneStatus = ""
     @Published private(set) var clipboardStatus = ""
     @Published private(set) var keyboardInputStatus = ""
     @Published var nativeTouchEnabled = false
@@ -397,6 +838,17 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     let appUpdates = AppUpdateChecker()
     private var appIsActive = false
     private lazy var audioPlayer = RemoteAudioPlayer()
+    private var audioSessionObservers: [NSObjectProtocol] = []
+    // A route change fires several notifications in a burst, and the recovery
+    // itself reconfigures the session, so bursts must not re-enter.
+    private var lastAudioRecovery = Date.distantPast
+    // Logs once per activation instead of per frame: the capture callback runs
+    // at the buffer rate and would flood the device log.
+    private var microphoneLoggedFirstFrame = false
+    // Non-zero while a microphone_request handshake is outstanding. The host
+    // echoes the id back, so a late reply to a cancelled request is ignored.
+    private var micRequestID: UInt32 = 0
+    private var nextMicRequestID: UInt32 = 0
     private var activeRemoteID = ""
     private var resolutionPreferenceKey = ""
     private var remoteAppVersion = ""
@@ -473,6 +925,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
             }
         }
         networkPath.start(queue: DispatchQueue(label: "crossdesk.signaling.path"))
+        observeAudioSession()
         pictureInPicture.requestFrame = { [weak self] in
             guard let self, self.isConnected else { return }
             self.bridge.requestKeyFrame()
@@ -498,6 +951,9 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
 
     deinit {
         networkPath.cancel()
+        for observer in audioSessionObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
         privacyTimer?.invalidate()
         presenceTimer?.invalidate()
         remoteVersionCheckTask?.cancel()
@@ -817,6 +1273,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
         selectedDisplay = 0
         connectionStatus = NSLocalizedString("未连接", comment: "")
         audioPlayer.endSession()
+        stopMicrophone()
         AppOrientation.endSession()
         appUpdates.checkIfNeeded()
     }
@@ -1421,6 +1878,189 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
     func sendKeyState(_ keyCode: UInt, isDown: Bool) {
         guard hasNetworkConsent, isConnected else { return }
         bridge.sendWindowsKeyCode(keyCode, isDown: isDown)
+    }
+
+    /// Touch forwarding lives on the bridge: upstream sends a phase-based
+    /// delta frame, so the view calls bridge.sendTouch directly.
+
+
+    /// Opens the phone microphone and streams it into the host's virtual cable.
+    ///
+    /// The host owns the device, so capture only starts after a
+    /// `microphone_request` handshake comes back ready. A busy or unavailable
+    /// host microphone therefore never leaves the phone recording into a stream
+    /// that nobody listens to.
+    func toggleMicrophone() {
+        if microphoneEnabled {
+            stopMicrophone()
+            return
+        }
+        guard isConnected else {
+            microphoneStatus = NSLocalizedString("连接后才能使用麦克风", comment: "")
+            return
+        }
+        RemoteMicrophone.requestPermission { [weak self] granted in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard granted else {
+                    self.microphoneStatus = NSLocalizedString(
+                        "麦克风权限被拒绝，请在系统设置中允许 CrossDesk 使用麦克风",
+                        comment: "")
+                    return
+                }
+                self.requestMicrophone()
+            }
+        }
+    }
+
+    private func requestMicrophone() {
+        guard isConnected, hasNetworkConsent, !microphoneEnabled, micRequestID == 0 else { return }
+        var id = nextMicRequestID &+ 1
+        if id == 0 { id = 1 }
+        nextMicRequestID = id
+        micRequestID = id
+        microphoneStatus = NSLocalizedString("正在等待电脑端确认…", comment: "")
+        bridge.requestMicrophone(requestID: id)
+    }
+
+    /// The host answered the handshake. Only the newest request may proceed.
+    func rtcBridge(_ bridge: CrossDeskRTCBridge,
+                   didResolveMicrophoneRequest requestID: UInt32,
+                   ready: Bool) {
+        guard requestID == micRequestID else { return }
+        guard ready else {
+            micRequestID = 0
+            microphoneStatus = NSLocalizedString("电脑端麦克风正被占用或不可用", comment: "")
+            return
+        }
+        startMicrophone()
+    }
+
+    private func startMicrophone() {
+        guard isConnected, hasNetworkConsent, !microphoneEnabled else {
+            NSLog("[CrossDesk] microphone blocked connected=%d consent=%d enabled=%d",
+                  isConnected ? 1 : 0, hasNetworkConsent ? 1 : 0, microphoneEnabled ? 1 : 0)
+            return
+        }
+        let sink: (Data) -> Void = { [weak self] data in
+            guard let self, self.microphoneEnabled, self.isConnected,
+                  self.hasNetworkConsent, !self.privacyScreen.unlockNotice else { return }
+            if !self.microphoneLoggedFirstFrame {
+                self.microphoneLoggedFirstFrame = true
+                NSLog("[CrossDesk] microphone first frame bytes=%d", data.count)
+            }
+            self.bridge.sendMicrophonePCM(data)
+        }
+        guard audioPlayer.startMicrophone(sink) else {
+            NSLog("[CrossDesk] microphone start failed")
+            audioPlayer.stopMicrophone()
+            let detail = audioPlayer.lastMicrophoneFailure
+            microphoneStatus = detail.isEmpty
+                ? NSLocalizedString("麦克风启动失败，请检查系统音频设置", comment: "")
+                : "麦克风启动失败（\(detail)）"
+            releaseMicrophoneRequest()
+            return
+        }
+        microphoneEnabled = true
+        microphoneLoggedFirstFrame = false
+        microphoneStatus = ""
+        NSLog("[CrossDesk] microphone started")
+    }
+
+    private func stopMicrophone() {
+        guard microphoneEnabled else { return }
+        audioPlayer.stopMicrophone()
+        microphoneEnabled = false
+        microphoneLoggedFirstFrame = false
+        releaseMicrophoneRequest()
+        NSLog("[CrossDesk] microphone stopped")
+    }
+
+    private func releaseMicrophoneRequest() {
+        guard micRequestID != 0 else { return }
+        bridge.releaseMicrophone(requestID: micRequestID)
+        micRequestID = 0
+    }
+
+    func clearMicrophoneStatus() {
+        microphoneStatus = ""
+    }
+
+    /// Audio survives things the code cannot prevent: phone calls, headphone
+    /// plug/unplug, a system-wide media reset. None of them restart an engine
+    /// or reinstall a tap, so without these observers the microphone goes quiet
+    /// until the user toggles it twice.
+    private func observeAudioSession() {
+        let center = NotificationCenter.default
+        audioSessionObservers.append(center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil, queue: .main
+        ) { [weak self] note in
+            self?.handleAudioInterruption(note)
+        })
+        audioSessionObservers.append(center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] note in
+            self?.handleAudioRouteChange(note)
+        })
+        audioSessionObservers.append(center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.recoverAudio(rebuildMicrophone: true)
+        })
+    }
+
+    private func handleAudioInterruption(_ note: Notification) {
+        guard let info = note.userInfo,
+              let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        switch type {
+        case .began:
+            // The system has already silenced output; discard the cushion so
+            // playback resumes at the live edge instead of replaying it.
+            audioPlayer.prepareForInterruption()
+        case .ended:
+            let rawOptions = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: rawOptions)
+            guard options.contains(.shouldResume) else {
+                NSLog("[CrossDesk] audio interruption ended without resume permission")
+                return
+            }
+            recoverAudio(rebuildMicrophone: true)
+        @unknown default:
+            break
+        }
+    }
+
+    private func handleAudioRouteChange(_ note: Notification) {
+        guard let info = note.userInfo,
+              let raw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+        switch reason {
+        // .categoryChange is deliberately absent: our own microphone toggle
+        // posts it, and recovering on it would loop.
+        case .newDeviceAvailable, .oldDeviceUnavailable, .override,
+             .routeConfigurationChange:
+            // The input node's format belongs to the old route, so the tap has
+            // to be rebuilt even when the microphone still looks enabled.
+            recoverAudio(rebuildMicrophone: true)
+        default:
+            break
+        }
+    }
+
+    private func recoverAudio(rebuildMicrophone: Bool) {
+        let now = Date()
+        guard now.timeIntervalSince(lastAudioRecovery) > 1.0 else { return }
+        lastAudioRecovery = now
+        NSLog("[CrossDesk] recovering audio after a system change")
+        // Re-asserts the category, restarts the engine and reinstalls the input
+        // tap when the microphone is on.
+        audioPlayer.recoverSession()
+        guard rebuildMicrophone, microphoneEnabled else { return }
+        microphoneLoggedFirstFrame = false
     }
 
     func rtcBridge(_ bridge: CrossDeskRTCBridge, didChangeIdentityStorageError hasError: Bool) {
